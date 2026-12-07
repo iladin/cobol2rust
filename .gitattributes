@@ -1,0 +1,6 @@
+# The golden test suite compares program stdout byte-for-byte against
+# expected/*.txt; the COBOL programs emit LF. Keep LF everywhere so the
+# suite is green on any checkout, any platform.
+* text=auto eol=lf
+*.exe binary
+*.zip binary
