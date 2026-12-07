@@ -1,0 +1,7 @@
+loop body
+loop body
+loop body
+test-before i=3
+test-after i=1
+vary body
+vary body

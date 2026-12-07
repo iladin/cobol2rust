@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.pyc
+
+# Build artifacts
+build/
+dist/
+
+# Local toolchain (installed by run_tests.py / dev machines)
+.cargo/
+.rustup/
+rustup-init.exe
+
+# Sandbox / tool scratch
+.unsloth_sandbox
+.unsloth_tool_output/
+GitHub CLI/
+
+# Logs and local automation
+logs/
+unsloth-tmp/
+HOURLY_PROMPT.md
+run_hourly.bat
+
+# OS / editor junk
+.DS_Store
+Thumbs.db
+transcript-*.md

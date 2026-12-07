@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Golden-file test harness for cobol2rust.
+
+Compiles every examples/*.cbl, runs the resulting binary, and diffs its
+stdout against expected/<name>.txt. Usage:
+    python run_tests.py            # test all
+    python run_tests.py hello      # test one
+    python run_tests.py --regen    # rewrite expected/*.txt from current output
+"""
+import os
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+EX = os.path.join(ROOT, "examples")
+EXP = os.path.join(ROOT, "expected")
+BUILD = os.path.join(ROOT, "build")
+
+# GNU toolchain: this box has no MSVC link.exe
+RUSTC = os.path.join(ROOT, ".cargo", "bin", "rustc.exe")
+TOOLCHAIN = "stable-x86_64-pc-windows-gnu"
+
+
+def rustc():
+    if os.path.exists(RUSTC):
+        return [os.path.join(ROOT, ".cargo", "bin", "rustup.exe"),
+                "run", TOOLCHAIN, RUSTC]
+    return ["rustc"]
+
+
+def run_one(name, regen=False):
+    cbl = os.path.join(EX, name + ".cbl")
+    rs = os.path.join(BUILD, name + ".rs")
+    exe = os.path.join(BUILD, name + ".exe")
+    exp = os.path.join(EXP, name + ".txt")
+
+    r = subprocess.run([sys.executable, os.path.join(ROOT, "cobol2rust.py"),
+                        cbl, "-o", rs], capture_output=True, text=True)
+    if r.returncode != 0:
+        return "FAIL", f"compile: {r.stdout.strip()} {r.stderr.strip()}"
+    r = subprocess.run(rustc() + ["-O", rs, "-o", exe],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        return "FAIL", f"rustc: {r.stderr.strip()[:500]}"
+    r = subprocess.run([exe], capture_output=True, text=True, timeout=10)
+    out = r.stdout
+    if regen:
+        os.makedirs(EXP, exist_ok=True)
+        with open(exp, "w", newline="") as f:
+            f.write(out)
+        return "REGEN", exp
+    if not os.path.exists(exp):
+        return "NEW", f"no expected file; run with --regen to create"
+    with open(exp, newline="") as f:
+        want = f.read()
+    if out == want:
+        return "PASS", ""
+    if r.returncode != 0:
+        return "FAIL", f"exit code {r.returncode}: {r.stderr.strip()[:300]}"
+    return "DIFF", f"got:\n{out!r}\nwant:\n{want!r}"
+
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    regen = "--regen" in sys.argv
+    names = args or sorted(f[:-4] for f in os.listdir(EX)
+                           if f.endswith(".cbl"))
+    results = []
+    for n in names:
+        status, msg = run_one(n, regen)
+        results.append((n, status, msg))
+        line = f"[{status:>5}] {n}"
+        if status == "NEW":
+            line += "\n       UNVERIFIED: no golden file; add via --regen once output is confirmed correct"
+        if msg and status != "REGEN":
+            line += "\n" + "\n".join("       " + l for l in msg.splitlines())
+        print(line)
+    bad = [n for n, s, _ in results if s in ("FAIL", "DIFF", "NEW")]
+    print(f"\n{len(results) - len(bad)}/{len(results)} passed")
+    sys.exit(1 if bad else 0)
+
+
+if __name__ == "__main__":
+    main()

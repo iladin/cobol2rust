@@ -1,0 +1,4 @@
+equal literal
+is equal
+not equal
+field ne field

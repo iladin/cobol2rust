@@ -1,0 +1,90 @@
+# cobol2rust
+
+A self-contained **COBOL → Rust compiler** in a single Python file (3.10+,
+zero third-party dependencies). Compiles a useful subset of COBOL 85 to a
+Rust program, which you then compile to a native binary with `rustc`.
+
+```console
+$ python cobol2rust.py examples/hello.cbl -o build/hello.rs
+compiled examples/hello.cbl -> build/hello.rs  (program HELLO)
+next: rustc -O build/hello.rs -o build/hello.exe
+
+$ rustc -O build/hello.rs -o build/hello.exe && build/hello.exe
+Hello, World!
+```
+
+Or let the compiler drive rustc for you:
+
+```console
+$ python cobol2rust.py examples/payroll.cbl --run          # uses `rustc` from PATH
+$ python cobol2rust.py prog.cbl --run --rustc "rustup run stable rustc"   # custom
+```
+
+## CLI
+
+| Flag | Meaning |
+|---|---|
+| `source` | COBOL source file (`.cbl`/`.cob`, fixed-format) |
+| `-o PATH`, `--output PATH` | where to write the generated `.rs` (default: beside the source) |
+| `--emit-rs` | write the `.rs` and stop (the default; explicit form) |
+| `--run` | after emitting, compile with rustc and run the program |
+| `--rustc CMD` | rustc command line for `--run` (default `$COBOL2RUST_RUSTC` or `rustc`; whitespace-split, so wrapper commands work) |
+| `--version` | print version |
+
+`COPY` members are resolved relative to the source file's directory,
+the source directory, or `copy/` / `copylib/` subdirectories (`.cbl`/`.cob`,
+recursive, depth 8).
+
+## Supported subset
+
+| Area | Supported |
+|---|---|
+| **Division structure** | IDENTIFICATION, ENVIRONMENT, DATA (WORKING-STORAGE/LOCAL-STORAGE), PROCEDURE; period-scoped blocks |
+| **Data** | `01`–`49` level records, group items, `77`, numeric/alphabetic pictures incl. `V`, `S`, repetition counts and edit symbols, `VALUE` clauses |
+| **Arithmetic** | `ADD`/`SUBTRACT` (TO & FROM), `MULTIPLY`, `DIVIDE` (GIVING/REMAINDER), `COMPUTE` with `+ - * /`, parentheses, unary minus |
+| **MOVE** | single, broadcast (`MOVE ZEROS TO ...`), multi-item; truncation of overlong literals into `PIC X` fields |
+| **Conditionals** | `IF/ELSE IF/ELSE`, `EVALUATE` (TRUE/FALSE, expr & value forms, `ALSO`, `THRU`, `OTHER`), relational & boolean operators (`IS GREATER THAN`, `AND/OR/NOT`) |
+| **Control flow** | `PERFORM para[ THRU]`, `PERFORM ... TIMES`, `PERFORM VARYING ... FROM ... BY ... UNTIL`, `WITH TEST BEFORE/AFTER`, `GO TO`, `STOP RUN`, `CONTINUE`, `EXIT` |
+| **String verbs** | `STRING ... DELIMITED BY ... INTO ... SIZE`, `UNSTRING ... DELIMITED BY ... INTO ... COUNT IN/COUNTS IN`, `INSPECT TALLYING/REPLACING ALL/FIRST/LEADING/TRAILING`, ON/NOT ON SIZE ERROR |
+| **Tables** | `OCCURS n`, `OCCURS n TO m DEPENDING ON var`, subscripting (bounds-safe), `SET index TO n`, index arithmetic, `SEARCH`/`SEARCH ALL` (linear scan), `AT END` |
+| **File I/O** | `FD` + `VALUE OF FILE-ID`, line-based sequential files via `std::fs`: `OPEN INPUT/OUTPUT/I-O/EXTEND`, `READ ... INTO ... AT END/NOT AT END` (inline or paragraph), `WRITE`, `REWRITE`, `CLOSE` |
+| **Misc** | `DISPLAY` (numeric formatting per PIC, string padding), **PIC edit symbols** `, . $ * + - B 0 Z` (Z suppression, floating `$$`/`**`, conditional commas, sign slots), `ACCEPT ... FROM DATE` (YYYYMMDD), `COPY` (textual), `INITIALIZE`, `ZERO/SPACE/HIGH-VALUES/LOW-VALUES` literals |
+| **Codegen style** | Every statement is a numbered step in a PC state machine — no Rust control flow, so COBOL `GO TO`/`PERFORM THRU` semantics are exact |
+
+### Explicit non-goals (v1)
+
+- CICS/DB2/SQL embedded, REPORT WRITER, SORT/MERGE
+- dynamic `CALL`, interprogram communication, `CALL "C"` passthrough
+- ANSI-74 vs ANSI-85 dialect switching, threads, free-format source
+- stored edit pictures on `MOVE` (editing is DISPLAY-time only)
+
+## Testing
+
+```
+python run_tests.py            # compile+run every examples/*.cbl, diff vs expected/
+python run_tests.py hello      # one test
+python run_tests.py --regen    # rewrite expected/*.txt after eyeballing output
+```
+
+Goldens live in `expected/`. A status of `NEW` means "no golden yet" and
+counts as a failure until regenerated.
+
+## Layout
+
+```
+cobol2rust.py    the compiler (single file)
+run_tests.py     golden-file harness
+examples/        sample programs, one feature area each
+examples/copy/   COPY members (subdir so they aren't globbed as tests)
+expected/        golden stdout per example
+ROADMAP.md       milestones & status
+AGENTS.md        maintainer notes, codegen patterns, known pitfalls
+```
+
+## Notes & limitations
+
+- Fixed-format source only; comments in column 7 (`*` or `/`).
+- Files are line-based text records (`std::fs` lines); no record blocking, no variable-length segments.
+- `SEARCH ALL` performs a linear scan (first match in entry order), not binary search.
+- Division by zero panics with a message (same observable behavior as a COBOL run abort).
+- The generated Rust is plain `fn main()` + a `__Ctx` struct; inspect `build/*.rs` to see exactly what your COBOL became.

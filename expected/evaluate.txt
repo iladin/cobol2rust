@@ -1,0 +1,4 @@
+the answer
+in range-ish
+n is mid
+an apple a day

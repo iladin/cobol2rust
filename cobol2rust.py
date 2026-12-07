@@ -1,0 +1,2740 @@
+#!/usr/bin/env python3
+"""
+cobol2rust -- a compiler from a practical subset of COBOL (85-ish) to Rust.
+
+Pipeline:  source -> lexer -> parser (AST) -> codegen (Rust source)
+
+The generated Rust program is a single self-contained file:
+  * WORKING-STORAGE items  -> fields of a `__Ctx` struct (fixed-point semantics
+                              are approximated: integer PICs become i64,
+                              PICs with a V assume decimal, X PICs become String)
+  * paragraphs             -> labels inside an explicit program-counter loop
+                              (handles GO TO / PERFORM / EXIT PARAGRAPH uniformly)
+
+Supported subset
+  DATA DIVISION : WORKING-STORAGE SECTION, levels 01-49/77, group levels,
+                  PIC 9/9(...)/S9/V/X(n)/Z, VALUE / VALUE IS, literal values.
+  PROCEDURE DIV : MOVE..TO, ADD/SUBTRACT/MULTIPLY/DIVIDE (TO/BY/INTO/GIVING),
+                  COMPUTE (full arithmetic expression grammar), DISPLAY,
+                  IF/ELSE/END-IF, PERFORM para., PERFORM UNTIL..END-PERFORM,
+                  GO TO, EXIT PARAGRAPH / EXIT PROGRAM, STOP RUN / RUN,
+                  SET..TO, INITIALIZE, CONTINUE, NEXT SENTENCE,
+                  STRING/UNSTRING (WITH/NOT ON SIZE ERROR), INSPECT,
+                  OCCURS tables (fixed + DEPENDING ON), SEARCH / SEARCH ALL,
+                  sequential file I/O (OPEN/READ/WRITE/REWRITE/CLOSE,
+                  AT END / NOT AT END).
+  Lexing        : fixed-format sequence numbers (cols 1-6) stripped,
+                  `*` / `--` comments (full line and inline), free format OK.
+
+Not supported (v1): sections, dynamic CALL, REPORT WRITER, SORT/MERGE,
+numeric editing (PIC symbols , . $ * + - B Z), ACCEPT/FROM DATE.
+"""
+import argparse
+import os
+import re
+import subprocess
+import sys
+
+__version__ = "0.1.0"
+
+
+class CobolError(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------
+# Lexer
+# --------------------------------------------------------------------------
+
+RUST_KEYWORDS = {
+    "as", "break", "const", "continue", "crate", "else", "enum", "extern",
+    "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod",
+    "move", "mut", "pub", "ref", "return", "self", "static", "struct",
+    "super", "trait", "true", "type", "unsafe", "use", "where", "while",
+    "box", "dyn", "abstract", "become", "final", "macro", "override",
+    "priv", "typeof", "unsized", "virtual", "yield", "try", "async", "await",
+}
+
+STMT_KEYWORDS = {
+    "MOVE", "ADD", "SUBTRACT", "MULTIPLY", "DIVIDE", "COMPUTE", "DISPLAY",
+    "IF", "PERFORM", "GO", "STOP", "SET", "INITIALIZE", "EXIT", "CONTINUE",
+    "NEXT", "EVALUATE", "CALL", "OPEN", "CLOSE", "READ", "WRITE", "STRING",
+    "UNSTRING", "INSPECT", "SEARCH", "SORT", "MERGE", "COPY", "EXEC",
+    "ACCEPT", "END", "ELSE",
+    "END-IF", "END-PERFORM", "END-EVALUATE", "END-ADD", "END-SUBTRACT",
+    "END-MULTIPLY", "END-DIVIDE", "END-COMPUTE", "END-CALL", "END-STRING",
+    "END-UNSTRING", "END-WRITE", "END-READ", "END-RETURN", "END-SEARCH",
+    "END-INSPECT",
+    "END-RECEIVE", "END-DELETE", "END-INVOKE", "THEN", "UNTIL", "WHILE",
+    "TO", "BY", "INTO", "GIVING", "IS", "NOT", "AND", "OR", "ROUNDED",
+    "TIMES", "THRU", "THROUGH", "WITH", "TEST", "AFTER", "BEFORE", "UPON",
+    "USING", "RETURNING", "VALUE", "VALUES", "ARE", "FROM", "INPUT",
+    "WHEN", "OTHER", "ALSO", "THAN", "GREATER", "LESS", "EQUAL",
+    "EQUALS", "EQUAL-TO", "ABOVE", "BELOW",
+    "OUTPUT", "I-O", "EXTEND", "RESET", "REWRITE", "VALIDATE",
+}
+
+TOKRE = re.compile(r"""
+    (?P<str>\"[^\"]*\")
+  | (?P<num>\d+(?:\.\d+)?)
+  | (?P<word>[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9][A-Za-z0-9]*)*)
+  | (?P<op>>=|<=|<>|!=|[=<>+\-*/(),;.$])
+  | (?P<ws>\s+)
+""", re.X)
+
+
+def _clean_source(src):
+    out = []
+    for lineno, line in enumerate(src.splitlines(), 1):
+        l = line
+        # fixed-format: strip sequence-number area (cols 1-6) when present
+        if len(l) >= 7 and l[:6].strip().isdigit() and l[6] != " ":
+            l = l[7:]
+        s = l.strip()
+        if s.startswith("*") or s.startswith("--"):
+            continue  # comment line
+        # strip inline -- comments outside of string literals
+        inq = False
+        cut = len(l)
+        for j, ch in enumerate(l):
+            if ch == '"':
+                inq = not inq
+            elif not inq and l[j:j + 2] == "--":
+                cut = j
+                break
+        out.append((l[:cut], lineno))
+    return out
+
+
+def lex(src):
+    toks = []  # (kind, value, line)
+    for text, lineno in _clean_source(src):
+        pos = 0
+        while pos < len(text):
+            m = TOKRE.match(text, pos)
+            if not m:
+                raise CobolError(f"line {lineno}: unexpected character {text[pos]!r}")
+            pos = m.end()
+            kind = m.lastgroup
+            v = m.group()
+            if kind == "ws":
+                continue
+            if kind == "str":
+                toks.append(("str", v[1:-1], lineno))
+            elif kind == "num":
+                toks.append(("num", v, lineno))
+            elif kind == "word":
+                toks.append(("word", v, lineno))
+            else:
+                toks.append(("op", v, lineno))
+    toks.append(("eof", "", 0))
+    return toks
+
+
+# --------------------------------------------------------------------------
+# PIC handling
+# --------------------------------------------------------------------------
+
+EDIT_INSERT = "$,*+-B"  # pure insertion / floating / sign / blank pic chars
+
+
+def parse_pic(pic):
+    """Return dict(kind, indig, dec, signed, len[, edit]).
+
+    Edit pictures (containing , . $ * + - B or Z symbols) also carry the
+    raw picture in info["edit"]; DISPLAY then routes the field through the
+    runtime __edit_fmt() helper. Type/len/dec are computed from the
+    underlying unedited picture: '.' acts as implied 'V', '0' as '9', and
+    the insertion characters are ignored.
+    """
+    raw = pic.upper().replace(" ", "")
+    signed = raw.startswith("S")
+    p = raw[1:] if signed else raw
+    has_edit = any(c in p for c in EDIT_INSERT) or "." in p or "Z" in p
+    if has_edit:
+        under = []
+        for c in p:
+            if c in EDIT_INSERT:
+                continue
+            if c == ".":
+                under.append("V")
+            elif c == "0":
+                under.append("9")
+            else:
+                under.append(c)
+        under = "".join(under)
+    else:
+        under = p
+    info = _parse_pic_under(under, signed, pic)
+    if has_edit:
+        info["edit"] = raw
+    return info
+
+
+def _parse_pic_under(p, signed, pic):
+    """Analyse an already-unedited picture string (S prefix removed)."""
+
+    def expand(seg):
+        out, i = [], 0
+        while i < len(seg):
+            c = seg[i]
+            if c not in "9VXZ":
+                raise CobolError(f"unsupported PIC character {c!r} in {pic!r}")
+            if i + 1 < len(seg) and seg[i + 1] == "(":
+                j = seg.find(")", i)
+                if j < 0:
+                    raise CobolError(f"unbalanced PIC parentheses in {pic!r}")
+                out.append(c * int(seg[i + 2:j]))
+                i = j + 1
+            else:
+                out.append(c)
+                i += 1
+        return "".join(out)
+
+    if "V" in p:
+        int_part, dec_part = p.split("V", 1)
+        int_part, dec_part = expand(int_part), expand(dec_part)
+    else:
+        int_part, dec_part = expand(p), ""
+
+    # trim trailing suppression/zero placeholders
+    int_part = re.sub(r"[Z0]+$", lambda m: "9" * 0, int_part) if int_part.endswith("Z") else int_part
+    int_part = int_part.rstrip("Z")
+    if not int_part:
+        int_part = "9"
+
+    is_str = "X" in (int_part + dec_part) or "X" in p
+    if is_str:
+        return {"kind": "str", "len": len(int_part) + len(dec_part),
+                "signed": signed, "indig": 0, "dec": 0}
+    if dec_part:
+        return {"kind": "float", "len": len(int_part) + len(dec_part),
+                "signed": signed, "indig": len(int_part), "dec": len(dec_part)}
+    return {"kind": "int", "len": len(int_part), "signed": signed,
+            "indig": len(int_part), "dec": 0}
+
+
+def field_name(full):
+    f = full.replace("-", "_").lower()
+    if f in RUST_KEYWORDS or not re.match(r"^[a-z_][a-z0-9_]*$", f):
+        f = "_" + f
+    return f
+
+
+# --------------------------------------------------------------------------
+# Parser
+# --------------------------------------------------------------------------
+
+class Parser:
+    def __init__(self, src):
+        self.toks = lex(src)
+        self.i = 0
+        self.items = []          # data items
+        self.paragraphs = []     # {'name', 'body'}
+        self.files = {}          # FD registry: NAME -> {name, path, rec}
+        self._pending_fd = None  # FD awaiting its record entry
+        self.program = None
+
+    # -- token helpers -----------------------------------------------------
+    def peek(self, k=0):
+        j = self.i + k
+        return self.toks[j] if j < len(self.toks) else ("eof", "", 0)
+
+    def next(self):
+        t = self.peek()
+        self.i += 1
+        return t
+
+    def at_word(self, w):
+        t = self.peek()
+        return t[0] == "word" and t[1].upper() == w
+
+    def at_op(self, s):
+        t = self.peek()
+        return t[0] == "op" and t[1] == s
+
+    def eat_word(self, w):
+        if self.at_word(w):
+            self.i += 1
+            return True
+        return False
+
+    def at_dot(self):
+        t = self.peek()
+        return t[0] == "op" and t[1] == "."
+
+    def expect_word(self, w):
+        if not self.eat_word(w):
+            t = self.peek()
+            raise CobolError(f"line {t[2]}: expected {w}, found {t[1]!r}")
+
+    def expect_dot(self):
+        if not self.at_dot():
+            t = self.peek()
+            raise CobolError(f"line {t[2]}: expected '.', found {t[1]!r}")
+        self.i += 1
+
+    def at_stmt_boundary(self):
+        t = self.peek()
+        if t[0] == "eof":
+            return True
+        if t[0] == "op" and t[1] in ".,":
+            return True
+        if t[0] == "word" and t[1].upper() in STMT_KEYWORDS:
+            return True
+        # an AT END clause header ends the previous statement (SEARCH/READ
+        # inline bodies): stop before AT so it is never parsed as a data name
+        if t[0] == "word" and t[1].upper() == "AT" \
+                and self.peek(1)[0] == "word" \
+                and self.peek(1)[1].upper() == "END":
+            return True
+        return False
+
+    def ident(self):
+        t = self.peek()
+        if t[0] != "word":
+            raise CobolError(f"line {t[2]}: expected identifier, found {t[1]!r}")
+        self.i += 1
+        return t[1].upper()
+
+    # -- whole program ------------------------------------------------------
+    def parse_program(self):
+        self.expect_word("IDENTIFICATION")
+        self.expect_word("DIVISION")
+        self.expect_dot()
+        # identification entries: PROGRAM-ID. name. plus anything else up to '.'
+        while not self.at_dot() and self.peek()[0] != "eof":
+            w = self.next()[1].upper()
+            if w == "PROGRAM-ID":
+                self.expect_dot()
+                self.program = self.ident()
+            # skip rest of this entry
+            while not self.at_dot() and self.peek()[0] != "eof":
+                self.next()
+        self.expect_dot()
+
+        if self.at_word("DATA"):
+            self.parse_data_division()
+        self.expect_word("PROCEDURE")
+        self.expect_word("DIVISION")
+        self.expect_dot()
+        self.parse_procedure_division()
+        if not self.paragraphs:
+            self.paragraphs.append({"name": None, "body": []})
+        return self
+
+    # -- DATA DIVISION ------------------------------------------------------
+    def parse_data_division(self):
+        self.expect_word("DATA")
+        self.expect_word("DIVISION")
+        self.expect_dot()
+        prefix_stack = []  # [(level, name)]
+        while True:
+            t = self.peek()
+            if t[0] == "eof":
+                raise CobolError("DATA DIVISION never reaches PROCEDURE DIVISION")
+            if t[0] == "word" and t[1].upper() == "PROCEDURE":
+                break
+            if t[0] == "word" and t[1].upper() in ("WORKING-STORAGE", "LOCAL-STORAGE",
+                                                    "FILE", "REPORT"):
+                self.next()
+                self.expect_word("SECTION")
+                self.expect_dot()
+                continue
+            if t[0] == "word" and t[1].upper() == "FD":
+                self._parse_fd()
+                continue
+            self.parse_data_entry(prefix_stack)
+
+    def _parse_fd(self):
+        """FD name [RECORDING MODE IS x] [VALUE OF FILE-ID [IS] "path"] ."""
+        self.next()
+        fname = self.ident().upper()
+        if self.eat_word("RECORDING"):
+            self.expect_word("MODE")
+            self.eat_word("IS")
+            self.next()                      # recording mode char (ignored)
+        path = None
+        if self.at_word("VALUE") or self.at_word("VALUES"):
+            self.next()
+            self.eat_word("OF")
+            self.expect_word("FILE-ID")
+            self.eat_word("IS")
+            t = self.next()
+            if t[0] != "str":
+                raise CobolError(f"line {t[2]}: FILE-ID expects a quoted path")
+            path = t[1]
+        self.expect_dot()
+        self._pending_fd = {"name": fname, "path": path}
+
+    def parse_data_entry(self, prefix_stack):
+        t = self.next()
+        if t[0] == "num":
+            level = int(t[1])
+        elif t[0] == "word" and t[1].upper() == "77":
+            level = 77
+        else:
+            raise CobolError(f"line {t[2]}: expected record level, found {t[1]!r}")
+        name = self.ident()
+
+        # pop group prefixes at or below this level
+        while prefix_stack and prefix_stack[-1][0] >= level:
+            prefix_stack.pop()
+        full = "-".join([p[1] for p in prefix_stack] + [name]) if prefix_stack else name
+        if level != 77:
+            prefix_stack.append((level, name))
+
+        item = {"name": full, "short": name, "level": level,
+                "field": field_name(full), "pic": None, "value": None}
+
+        # optional PIC
+        pic = None
+        if self.at_word("PIC") or self.at_word("PICTURE"):
+            self.next()
+            self.eat_word("IS")
+            pic = self.read_pic()
+            item["pic"] = pic
+            info = parse_pic(pic)
+            item["picinfo"] = info
+            item["type"] = {"int": "i64", "float": "f64", "str": "str"}[info["kind"]]
+            item["len"] = info["len"]
+            item["dec"] = info["dec"]
+
+            # optional VALUE [IS]
+            if self.at_word("VALUE") or self.at_word("VALUES"):
+                self.next()
+                self.eat_word("IS")
+                self.eat_word("ARE")
+                item["value"] = self.parse_item()
+        else:
+            # group level -> no code of its own (fields are flattened)
+            item["picinfo"] = {"kind": "group", "len": 0, "dec": 0, "signed": False}
+            item["type"] = "group"
+            item["len"] = 0
+            item["dec"] = 0
+            # skip to the terminating period of the entry
+            while not self.at_dot() and self.peek()[0] != "eof":
+                if self.at_word("PIC"):
+                    break
+                if self.at_word("OCCURS"):
+                    raise CobolError(
+                        f"line {self.peek()[2]}: OCCURS on a group item is "
+                        "not supported yet")
+                self.next()
+
+        # OCCURS n [TO m] [TIMES] [DEPENDING ON var] -- tables (M5)
+        if self.at_word("OCCURS"):
+            self.next()
+            t = self.next()
+            if t[0] != "num":
+                raise CobolError(f"line {t[2]}: OCCURS expects a count")
+            n = int(float(t[1]))
+            if n < 1:
+                raise CobolError(f"line {t[2]}: OCCURS count must be >= 1")
+            lo = 1
+            if self.at_word("TO") or self.at_word("THROUGH"):
+                self.next()
+                t2 = self.next()
+                if t2[0] != "num":
+                    raise CobolError(f"line {t2[2]}: OCCURS n TO expects "
+                                     "an upper count")
+                lo = n
+                n = int(float(t2[1]))
+                if n < lo:
+                    raise CobolError(f"line {t2[2]}: OCCURS range is lo TO "
+                                     "hi, got hi < lo")
+            self.eat_word("TIMES")
+            if self.at_word("DEPENDING"):
+                self.next()
+                self.expect_word("ON")
+                vt = self.next()
+                if vt[0] != "word":
+                    raise CobolError(f"line {vt[2]}: DEPENDING ON expects a "
+                                     "numeric data name")
+                # allocate for the max; runtime length = the odo variable
+                item["occurs"] = n
+                item["odo"] = {"var": vt[1].upper(), "min": lo, "max": n}
+            else:
+                item["occurs"] = n
+            # VALUE may trail OCCURS: PIC X(3) OCCURS 2 VALUE "ab"
+            if self.at_word("VALUE") or self.at_word("VALUES"):
+                self.next()
+                self.eat_word("IS")
+                self.eat_word("ARE")
+                item["value"] = self.parse_item()
+        self.expect_dot()
+        self.items.append(item)
+        # an FD's record area is the 01 entry that follows the FD line
+        if self._pending_fd is not None:
+            fd = self._pending_fd
+            fd["rec"] = item
+            if fd["path"] is None:
+                # path may also trail the record entry
+                if self.at_word("VALUE") or self.at_word("VALUES"):
+                    self.next()
+                    self.eat_word("OF")
+                    self.expect_word("FILE-ID")
+                    self.eat_word("IS")
+                    fd["path"] = self.next()[1]
+                else:
+                    fd["path"] = fd["name"].lower() + ".dat"
+            self.files[fd["name"]] = fd
+            self._pending_fd = None
+
+    def read_pic(self):
+        PICW = re.compile(r"[0-9SVXZPB]+")
+        pl = None                      # line the picture started on
+        chars = ""
+        while True:
+            t = self.peek()
+            if pl is None:
+                if t[0] == "eof":
+                    break
+                pl = t[2]
+            if t[2] != pl:
+                break                  # pictures live on a single line
+            if t[0] == "word":
+                w = t[1].upper()
+                if w in STMT_KEYWORDS or w.startswith("VALUE"):
+                    break
+                if PICW.fullmatch(w) and w[0] in "0123456789SVXZPB":
+                    chars += w
+                    self.next()
+                    continue
+                break
+            if t[0] == "num":
+                chars += t[1]
+                self.next()
+                continue
+            if t[0] == "op" and t[1] in "(),$*+-,":
+                chars += t[1]
+                self.next()
+                continue
+            if t[0] == "op" and t[1] == ".":
+                # A '.' is a decimal point INSIDE the picture only when more
+                # picture characters follow it on the same line; otherwise it
+                # is the statement-terminating period.
+                nx = self.peek(1)
+                picish = (nx[0] == "num" or
+                          (nx[0] == "word" and PICW.fullmatch(nx[1].upper())))
+                if picish and nx[2] == t[2]:
+                    chars += "."
+                    self.next()
+                    continue
+                break
+            break
+        if not chars:
+            raise CobolError(f"line {t[2]}: malformed PIC clause")
+        return chars
+
+    # -- items / expressions --------------------------------------------------
+    def parse_item(self):
+        t = self.peek()
+        if t[0] == "op" and t[1] == "-":
+            self.next()
+            inner = self.parse_item()
+            if inner["k"] == "num":
+                inner["v"] = -inner["v"]
+                return inner
+            return {"k": "neg", "op": inner}
+        if t[0] == "num":
+            self.next()
+            if "." in t[1]:
+                dec = len(t[1].split(".", 1)[1])
+                return {"k": "num", "v": float(t[1]), "dec": dec}
+            return {"k": "num", "v": int(t[1]), "dec": 0}
+        if t[0] == "str":
+            self.next()
+            return {"k": "str", "v": t[1], "dec": 0}
+        if t[0] == "word":
+            w = t[1].upper()
+            if w in ("ZERO", "ZEROS", "ZEROES"):
+                self.next()
+                return {"k": "num", "v": 0, "dec": 0}
+            if w == "HIGH-VALUES":
+                self.next()
+                return {"k": "str", "v": "\xff", "dec": 0}
+            if w == "LOW-VALUES":
+                self.next()
+                return {"k": "str", "v": "\x00", "dec": 0}
+            if w == "SPACE" or w == "SPACES":
+                self.next()
+                return {"k": "str", "v": " ", "dec": 0}
+            if w in STMT_KEYWORDS:
+                raise CobolError(f"line {t[2]}: {w!r} used where an operand was expected")
+            self.next()
+            node = {"k": "var", "name": w, "dec": 0, "line": t[2]}
+            if self.at_op("("):
+                self.next()
+                idx = self.parse_expr()
+                if not self.at_op(")"):
+                    raise CobolError(f"line {t[2]}: unbalanced ( in "
+                                     f"subscript {w}(")
+                self.next()
+                node = {"k": "sub", "name": w, "idx": idx, "dec": 0,
+                        "line": t[2]}
+            return node
+        raise CobolError(f"line {t[2]}: expected an operand, found {t[1]!r}")
+
+    def parse_expr(self):
+        node = self.parse_term()
+        while True:
+            t = self.peek()
+            if t[0] == "op" and t[1] in "+-":
+                self.next()
+                rhs = self.parse_term()
+                node = {"k": "bin", "op": t[1], "l": node, "r": rhs}
+            else:
+                break
+        return node
+
+    def parse_term(self):
+        node = self.parse_factor()
+        while True:
+            t = self.peek()
+            if t[0] == "op" and t[1] in "*/":
+                self.next()
+                rhs = self.parse_factor()
+                node = {"k": "bin", "op": t[1], "l": node, "r": rhs}
+            else:
+                break
+        return node
+
+    def parse_factor(self):
+        t = self.peek()
+        if t[0] == "op" and t[1] == "-":
+            self.next()
+            return {"k": "neg", "op": self.parse_factor()}
+        if t[0] == "op" and t[1] == "(":
+            self.next()
+            e = self.parse_expr()
+            if not (self.peek()[0] == "op" and self.peek()[1] == ")"):
+                raise CobolError(f"line {self.peek()[2]}: expected ')'")
+            self.next()
+            return e
+        return self.parse_item()
+
+    def parse_cond(self):
+        clauses, ops = [], []
+        clauses.append(self.parse_cond_clause())
+        while self.at_word("AND") or self.at_word("OR"):
+            ops.append(self.next()[1].upper())
+            clauses.append(self.parse_cond_clause())
+        return {"k": "cond", "clauses": clauses, "ops": ops}
+
+    def parse_cond_clause(self):
+        neg = False
+        if self.at_word("NOT"):
+            self.next()
+            neg = True
+            inner = self.parse_cond_clause()
+            return {"k": "not", "c": inner}
+        # parenthesized condition: ( ... ) possibly containing AND/OR
+        if self.at_op("("):
+            self.next()
+            inner = self.parse_cond()
+            if not (self.peek()[0] == "op" and self.peek()[1] == ")"):
+                raise CobolError(f"line {self.peek()[2]}: expected ')'")
+            self.next()
+            return {"k": "not", "c": inner} if neg else inner
+        left = self.parse_expr()
+        is_op = self.eat_word("IS")
+        if self.at_word("NOT"):
+            self.next()
+            neg = not neg
+            self.eat_word("IS")   # IS NOT form: x IS NOT = y
+        op = None
+        t = self.peek()
+        if t[0] == "op" and t[1] in ("=", ">", "<", ">=", "<=", "<>", "!="):
+            op = self.next()[1]
+            if op == "!=":
+                op = "<>"
+        elif is_op:
+            op, neg2 = self._eval_rel()
+            if neg2 != neg:
+                op = {"=": "<>", "<>": "=", ">": "<=", "<": ">=",
+                      ">=": "<", "<=": ">"}[op]
+                neg = False
+        right = self.parse_expr()
+        cmp = {"k": "cmp", "op": op, "l": left, "r": right}
+        return {"k": "not", "c": cmp} if neg else cmp
+
+    # -- PROCEDURE DIVISION --------------------------------------------------
+    def parse_procedure_division(self):
+        cur = {"name": None, "body": []}
+        while True:
+            t = self.peek()
+            if t[0] == "eof":
+                break
+            # paragraph header: NAME.
+            if t[0] == "word" and self.peek(1)[0] == "op" and self.peek(1)[1] == "." \
+                    and t[1].upper() not in STMT_KEYWORDS:
+                name = self.next()[1].upper()
+                self.next()  # the dot
+                self.paragraphs.append(cur)
+                cur = {"name": name, "body": []}
+                continue
+            stmt, closed = self.parse_stmt()
+            cur["body"].append(stmt)
+            if closed:
+                self.paragraphs.append(cur)
+                cur = {"name": None, "body": []}
+                continue
+            if self.at_dot():
+                self.next()
+                self.paragraphs.append(cur)
+                cur = {"name": None, "body": []}
+                continue
+            # otherwise: statement had no trailing period; keep parsing
+        self.paragraphs.append(cur)
+
+    def _parse_block(self, end_kw):
+        body = []
+        closed_by_period = False
+        while True:
+            t = self.peek()
+            if t[0] == "eof":
+                closed_by_period = True
+                break
+            if t[0] == "word" and t[1].upper() == end_kw:
+                self.next()
+                break
+            if t[0] == "word" and t[1].upper() == "ELSE":
+                break  # ELSE terminates the THEN branch of an IF
+            if self.at_dot():
+                self.next()
+                closed_by_period = True
+                break
+            body.append(self.parse_stmt()[0])
+        return body, closed_by_period
+
+    def parse_stmt(self):
+        t = self.peek()
+        if t[0] != "word":
+            raise CobolError(f"line {t[2]}: expected a statement, found {t[1]!r}")
+        w = t[1].upper()
+        handler = getattr(self, "st_" + w.lower().replace("-", "_"), None)
+        if handler is None:
+            raise CobolError(f"line {t[2]}: unsupported or unknown statement {w!r}")
+        res = handler()
+        if isinstance(res, tuple):
+            return res
+        closed = bool(res.get("closed")) if isinstance(res, dict) else False
+        return res, closed
+
+    # MOVE
+    def st_move(self):
+        self.next()
+        srcs = []
+        while not self.at_word("TO") and self.peek()[0] != "eof":
+            srcs.append(self.parse_item())
+            if self.at_dot():
+                break
+        if not self.at_word("TO"):
+            raise CobolError(f"line {self.peek()[2]}: MOVE requires TO")
+        self.next()
+        dests = []
+        while True:
+            dests.append(self.parse_item())
+            if self.at_stmt_boundary():
+                break
+        if len(srcs) == 1 and len(dests) > 1:
+            pass  # broadcast
+        elif len(srcs) != len(dests) and len(srcs) != 1:
+            raise CobolError("MOVE: source/destination count mismatch")
+        return {"k": "move", "srcs": srcs, "dests": dests, "closed": False}
+
+    # ADD / SUBTRACT
+    def st_add(self):
+        return self._arith("add")
+
+    def st_subtract(self):
+        return self._arith("subtract")
+
+    def _arith(self, kind):
+        self.next()
+        terms = []
+        stops = {"TO", "FROM"} if kind == "subtract" else {"TO"}
+        while self.peek()[0] != "eof" and not any(self.at_word(w) for w in stops):
+            terms.append(self.parse_item())
+        if not terms:
+            raise CobolError(f"{kind.upper()}: expected at least one operand")
+        if self.at_word("FROM"):
+            mode = "from"          # SUBTRACT a FROM b [GIVING c]
+        elif self.at_word("TO"):
+            mode = "to"            # ADD/SUBTRACT a TO b [GIVING c]
+        else:
+            raise CobolError(f"{kind.upper()}: expected TO or FROM")
+        self.next()
+        dest = self.parse_item()
+        giving = None
+        if self.eat_word("GIVING"):
+            giving = self.parse_item()
+        rounded = self.eat_word("ROUNDED")
+        return {"k": kind, "terms": terms, "dest": dest, "mode": mode,
+                "giving": giving, "rounded": rounded, "closed": False}
+
+    # MULTIPLY / DIVIDE
+    def st_multiply(self):
+        self.next()
+        a = self.parse_item()
+        self.expect_word("BY")
+        b = self.parse_item()
+        giving = None
+        if self.eat_word("GIVING"):
+            giving = self.parse_item()
+        rounded = self.eat_word("ROUNDED")
+        return {"k": "multiply", "a": a, "b": b, "giving": giving,
+                "rounded": rounded, "closed": False}
+
+    def st_divide(self):
+        self.next()
+        a = self.parse_item()
+        into = self.eat_word("INTO")
+        if into:
+            b = self.parse_item()
+            a, b = b, a  # DIVIDE a INTO b  ==  b / a
+        else:
+            self.expect_word("BY")
+            b = self.parse_item()
+        giving = None
+        if self.eat_word("GIVING"):
+            giving = self.parse_item()
+        rounded = self.eat_word("ROUNDED")
+        if giving is None:
+            raise CobolError("DIVIDE: GIVING clause required in cobol2rust v1")
+        return {"k": "divide", "a": a, "b": b, "giving": giving,
+                "rounded": rounded, "closed": False}
+
+    # COMPUTE
+    def st_compute(self):
+        self.next()
+        dest = self.parse_item()
+        if not (self.peek()[0] == "op" and self.peek()[1] == "="):
+            raise CobolError(f"line {self.peek()[2]}: COMPUTE expects '=' after destination")
+        self.next()
+        expr = self.parse_expr()
+        rounded = self.eat_word("ROUNDED")
+        return {"k": "compute", "dest": dest, "expr": expr,
+                "rounded": rounded, "closed": False}
+
+    # -- shared piece: a STRING/UNSTRING source with optional DELIMITED BY --
+    def _delimited_src(self):
+        """Parse one source operand plus its optional DELIMITED BY clause.
+        Returns (item, delim) where delim is None for SIZE (whole field),
+        a str for a literal/space delimiter."""
+        src = self.parse_item()
+        delim = None
+        if self.at_word("DELIMITED"):
+            self.next()
+            self.expect_word("BY")
+            self.eat_word("ALL")          # ALL == first occurrence for us
+            if self.at_word("SIZE"):
+                self.next()
+                delim = None
+            elif self.at_word("SPACE") or self.at_word("SPACES"):
+                self.next()
+                delim = " "
+            else:
+                lit = self.parse_item()
+                if lit["k"] != "str":
+                    raise CobolError(
+                        f"line {lit.get('line', '?')}: DELIMITED BY expects "
+                        "a literal, SPACE, or SIZE")
+                delim = lit["v"]
+        return src, delim
+
+    def _parse_size_error(self, end_kw):
+        """Parse trailing [NOT] ON SIZE ERROR stmts clauses (either/both order).
+        Returns (on_body, noton_body), each None when absent."""
+        on_body = None
+        noton_body = None
+        while True:
+            not_on = self.at_word("NOT")
+            if not_on:
+                self.next()
+            if not self.at_word("ON"):
+                break
+            self.next()
+            self.expect_word("SIZE")
+            self.expect_word("ERROR")
+            body, _ = self._parse_size_body(end_kw)
+            if not_on:
+                noton_body = body
+            else:
+                on_body = body
+        return on_body, noton_body
+
+    def _parse_size_body(self, end_kw):
+        """Statements of an ON/NOT ON SIZE ERROR clause: stop at end_kw, a
+        period, EOF, or a trailing 'NOT ON SIZE ERROR' clause header."""
+        body = []
+        while True:
+            t = self.peek()
+            if t[0] == "eof" or self.at_dot():
+                break
+            if t[0] == "word" and t[1].upper() == end_kw:
+                break
+            if t[0] == "word" and t[1].upper() == "NOT" \
+               and self.peek(1)[0] == "word" \
+               and self.peek(1)[1].upper() in ("ON", "AT"):
+                break
+            body.append(self.parse_stmt()[0])
+        return body, False
+
+    # ACCEPT ident FROM DATE -- system date YYYYMMDD into the field
+    def st_accept(self):
+        self.next()
+        dest = self.parse_item()
+        self.expect_word("FROM")
+        unit = self.ident()
+        return {"k": "accept", "dest": dest, "unit": unit, "closed": False}
+
+    # STRING a [DELIMITED BY x] ... INTO b
+    def st_string(self):
+        self.next()
+        parts = []
+        while not self.at_word("INTO"):
+            if self.peek()[0] == "eof" or self.at_dot():
+                raise CobolError(f"line {self.peek()[2]}: STRING expects INTO")
+            parts.append(self._delimited_src())
+        if not parts:
+            raise CobolError("STRING: no source items")
+        self.expect_word("INTO")
+        dest = self.parse_item()
+        if self.at_word("WITH"):
+            raise CobolError("STRING WITH POINTER is not supported yet")
+        on_body, noton_body = self._parse_size_error("END-STRING")
+        closed = False
+        if self.at_word("END-STRING"):
+            self.next()
+            closed = True
+        return {"k": "string", "parts": parts, "dest": dest,
+                "onsize": on_body, "notonsize": noton_body, "closed": closed}
+
+    # UNSTRING src [DELIMITED BY x] INTO a[, b ...] [COUNT IN n]
+    def st_unstring(self):
+        self.next()
+        src, delim = self._delimited_src()
+        self.expect_word("INTO")
+        # COBOL separates receiving fields with spaces; commas tolerated too.
+        # Stop at any statement keyword (COUNT, END-UNSTRING, the next stmt...).
+        dests = []
+        while True:
+            t = self.peek()
+            if t[0] == "eof" or self.at_dot():
+                break
+            if t[0] == "word" and (t[1].upper() in STMT_KEYWORDS
+                                   or t[1].upper() in ("COUNT", "COUNTS")):
+                break
+            # "ON SIZE ERROR" (no NOT) would otherwise be eaten as a dest id
+            if t[0] == "word" and t[1].upper() == "ON" \
+               and self.peek(1)[0] == "word" and self.peek(1)[1].upper() == "SIZE":
+                break
+            dests.append(self.parse_item())
+            if self.peek()[0] == "op" and self.peek()[1] == ",":
+                self.next()          # comma separator; keep going
+        count = None
+        counts = None
+        if self.at_word("COUNT"):
+            self.next()
+            self.expect_word("IN")
+            count = self.parse_item()
+        elif self.at_word("COUNTS"):
+            self.next()
+            self.expect_word("IN")
+            counts = []
+            while True:
+                t = self.peek()
+                if t[0] == "eof" or self.at_dot():
+                    break
+                if t[0] == "word" and (t[1].upper() in STMT_KEYWORDS
+                                       or t[1].upper() in ("COUNT", "COUNTS")):
+                    break
+                counts.append(self.parse_item())
+        on_body, noton_body = self._parse_size_error("END-UNSTRING")
+        closed = False
+        if self.at_word("END-UNSTRING"):
+            self.next()
+            closed = True
+        return {"k": "unstring", "src": src, "delim": delim, "dests": dests,
+                "count": count, "counts": counts,
+                "onsize": on_body, "notonsize": noton_body, "closed": closed}
+
+    # DISPLAY
+    def st_display(self):
+        self.next()
+        items = []
+        while not self.at_stmt_boundary():
+            items.append(self.parse_item())
+        if not items:
+            raise CobolError("DISPLAY: no items")
+        return {"k": "display", "items": items, "closed": False}
+
+    # EVALUATE -- desugared into a chain of nested IF nodes
+    def st_evaluate(self):
+        self.next()
+        truthy = False
+        negate = False
+        if self.at_word("TRUE"):
+            self.next()
+            truthy = True
+        elif self.at_word("FALSE"):
+            self.next()
+            negate = True
+        selector = None if (truthy or negate) else self.parse_expr()
+        arms = []            # (cond_node | None-for-OTHER, body)
+        period_closed = False
+        while True:
+            t = self.peek()
+            if t[0] == "eof":
+                period_closed = True
+                break
+            if self.at_dot():
+                self.next()
+                period_closed = True
+                break
+            if self.at_word("END-EVALUATE"):
+                self.next()
+                break
+            if not self.at_word("WHEN"):
+                raise CobolError(f"line {t[2]}: expected WHEN in EVALUATE, "
+                                 f"found {t[1]!r}")
+            self.next()
+            if self.at_word("OTHER"):
+                self.next()
+                arms.append((None, self._eval_arm_body()))
+                continue
+            conds, cops = self._eval_when_conds(selector, truthy, negate)
+            arms.append(({"k": "cond", "clauses": conds, "ops": cops},
+                          self._eval_arm_body()))
+        if not arms:
+            raise CobolError("EVALUATE: no WHEN clauses")
+        node = None
+        for cond_node, body in reversed(arms):
+            if cond_node is None:                       # WHEN OTHER
+                cond_node = {"k": "cond", "clauses":
+                             [{"k": "num", "v": 1, "dec": 0}], "ops": []}
+            node = {"k": "if", "cond": cond_node, "then": body,
+                    "else": [node] if node is not None else None,
+                    "closed": True}
+        return node, True
+
+    def _eval_arm_body(self):
+        body = []
+        while True:
+            t = self.peek()
+            if (t[0] == "eof" or self.at_dot() or self.at_word("WHEN")
+                    or self.at_word("END-EVALUATE")):
+                break
+            body.append(self.parse_stmt()[0])
+        return body
+
+    def _eval_when_conds(self, selector, truthy, negate=False):
+        """Parse one WHEN's condition list (up to ALSO); returns (clauses, ops).
+        ALSO-joined clauses are OR-ed; a THRU range is internally AND-ed.
+        In EVALUATE FALSE every clause is wrapped in NOT."""
+        conds, ops = [], []
+        while True:
+            if truthy or negate:
+                cl = self.parse_cond()
+                conds.append({"k": "not", "c": cl} if negate else cl)
+            else:
+                if self.at_word("ANY") or self.at_word("ALL"):
+                    raise CobolError("EVALUATE WHEN ANY/ALL is not supported")
+                lhs = self.parse_item()
+                if self.eat_word("THRU") or self.eat_word("THROUGH"):
+                    hi = self.parse_item()
+                    conds = [{"k": "cmp", "op": ">=", "l": selector, "r": lhs},
+                             {"k": "cmp", "op": "<=", "l": selector, "r": hi}]
+                    ops = ["AND"]
+                    break
+                op = None
+                neg = False
+                if self.eat_word("IS"):
+                    if self.at_op("=") or self.at_op("<>") or self.at_op(">") \
+                            or self.at_op("<") or self.at_op(">=") or self.at_op("<="):
+                        op = self.next()[1]
+                    else:
+                        op, neg = self._eval_rel()
+                    if neg:
+                        op = {"=": "<>", "<>": "=", ">": "<=", "<": ">=",
+                              ">=": "<", "<=": ">"}[op]
+                    rhs = self.parse_item()
+                    conds.append({"k": "cmp", "op": op, "l": lhs, "r": rhs})
+                else:
+                    conds.append({"k": "cmp", "op": "=", "l": selector, "r": lhs})
+            if self.at_word("ALSO"):
+                self.next()
+                ops.append("OR")
+                continue
+            break
+        return conds, ops
+
+    def _eval_rel(self):
+        """Read COBOL relational words: IS [NOT] GREATER THAN ... etc."""
+        neg = self.eat_word("NOT")
+        if self.at_word("GREATER") or self.at_word("ABOVE"):
+            self.next()
+            self.eat_word("THAN")
+            op = ">"
+            if self.eat_word("OR") and (self.at_word("EQUAL") or self.at_word("EQUAL-TO")):
+                self.next()
+                self.eat_word("TO")
+                op = ">="
+            return op, neg
+        if self.at_word("LESS") or self.at_word("BELOW"):
+            self.next()
+            self.eat_word("THAN")
+            op = "<"
+            if self.eat_word("OR") and (self.at_word("EQUAL") or self.at_word("EQUAL-TO")):
+                self.next()
+                self.eat_word("TO")
+                op = "<="
+            return op, neg
+        if self.at_word("EQUAL") or self.at_word("EQUALS") or self.at_word("EQUAL-TO"):
+            self.next()
+            self.eat_word("TO")
+            return ("=", neg)
+        raise CobolError(f"line {self.peek()[2]}: expected a relational "
+                         f"operator after IS in EVALUATE WHEN")
+
+    # IF
+    def st_if(self):
+        self.next()
+        cond = self.parse_cond()
+        self.eat_word("THEN")
+        then_body, closed = self._parse_block("END-IF")
+        else_body = None
+        if self.at_word("ELSE"):
+            self.next()
+            else_body, closed2 = self._parse_block("END-IF")
+            closed = closed or closed2
+        return {"k": "if", "cond": cond, "then": then_body,
+                "else": else_body, "closed": closed}
+
+    # PERFORM
+    def st_perform(self):
+        self.next()
+        if self.at_word("UNTIL"):
+            self.next()
+            cond = self.parse_cond()
+            test_after = self._eat_test_clause()
+            body, closed = self._parse_block("END-PERFORM")
+            return {"k": "perform_until", "cond": cond, "body": body,
+                    "test_after": test_after, "closed": closed}
+        if self.at_word("VARYING"):
+            self.next()
+            var = self.parse_item()
+            self.expect_word("FROM")
+            init = self.parse_item()
+            step = {"k": "num", "v": 1, "dec": 0}
+            if self.eat_word("BY"):
+                step = self.parse_item()
+            self.expect_word("UNTIL")
+            cond = self.parse_cond()
+            test_after = self._eat_test_clause()
+            body, closed = self._parse_block("END-PERFORM")
+            return {"k": "perform_varying", "var": var, "init": init,
+                    "step": step, "cond": cond, "body": body,
+                    "test_after": test_after, "closed": closed}
+        # PERFORM n TIMES [paragraph | inline body]
+        if self.peek()[0] == "num":
+            t1 = self.peek(1)
+            if t1[0] == "word" and t1[1].upper() in ("TIMES", "TIME"):
+                count = self.parse_item()
+                self.next()                     # TIMES/TIME
+                return self._finish_times(count)
+        name = self.ident()
+        # PERFORM para n TIMES -- unambiguous, returns directly
+        if self.peek()[0] == "num":
+            t1 = self.peek(1)
+            if t1[0] == "word" and t1[1].upper() in ("TIMES", "TIME"):
+                count = self.parse_item()
+                self.next()                     # TIMES/TIME
+                return {"k": "perform_times", "count": count,
+                        "para": name, "closed": False}
+        if self.at_word("THRU") or self.at_word("THROUGH"):
+            self.next()
+            end = self.ident()
+            return {"k": "perform_thru", "start": name, "end": end,
+                    "closed": False}
+        return {"k": "perform_call", "para": name, "closed": False}
+
+    def _eat_test_clause(self):
+        """[WITH TEST BEFORE | WITH TEST AFTER] -> False (default) / True."""
+        if not self.at_word("WITH"):
+            return False
+        self.next()
+        self.expect_word("TEST")
+        if self.eat_word("AFTER"):
+            return True
+        self.eat_word("BEFORE")
+        return False
+
+    def _finish_times(self, count):
+        """PERFORM n TIMES followed by a paragraph name or an inline body."""
+        t = self.peek()
+        if t[0] == "word" and t[1].upper() not in STMT_KEYWORDS | {"END-PERFORM"}:
+            # PERFORM n TIMES para-name
+            return self._finish_times_para(count, self.ident())
+        if t[0] == "word" and t[1].upper() in STMT_KEYWORDS and \
+           not self.at_word("END-PERFORM"):
+            # next statement begins: treat as inline body start
+            pass
+        body, closed = self._parse_block("END-PERFORM")
+        return {"k": "perform_times", "count": count, "body": body,
+                "closed": closed}
+
+    def _finish_times_para(self, count, para):
+        # a paragraph reference must be followed by a statement boundary
+        t = self.peek()
+        if t[0] == "period" or (t[0] == "word" and t[1].upper() in STMT_KEYWORDS):
+            return {"k": "perform_times", "count": count, "para": para,
+                    "closed": False}
+        raise CobolError(f"PERFORM ... TIMES: cannot parse reference near "
+                         f"line {t[2]}: expected a paragraph name")
+
+    # GO TO
+    def st_go(self):
+        self.next()
+        self.expect_word("TO")
+        name = self.ident()
+        return {"k": "goto", "para": name, "closed": False}
+
+    # STOP RUN / STOP RUNNING
+    def st_stop(self):
+        self.next()
+        if self.at_word("RUNNING") or self.at_word("RUN"):
+            self.next()
+        return {"k": "stop", "closed": False}
+
+    # SET x TO y
+    def st_set(self):
+        self.next()
+        dest = self.parse_item()
+        self.expect_word("TO")
+        src = self.parse_item()
+        return {"k": "move", "srcs": [src], "dests": [dest], "closed": False}
+
+    # SEARCH / SEARCH ALL -- linear scan over an OCCURS table (M5).
+    # SEARCH ALL is codegen'd as a linear scan too (same results for
+    # correct programs; a real binary search is a pure optimization).
+    def st_search(self):
+        self.next()
+        is_all = bool(self.eat_word("ALL"))
+        t = self.next()
+        if t[0] != "word":
+            raise CobolError(f"line {t[2]}: SEARCH expects a table name")
+        tbl = {"k": "var", "name": t[1].upper(), "line": t[2]}
+        vary = None
+        if self.at_word("VARYING") or self.at_word("INDEXED"):
+            self.next()
+            self.eat_word("BY")
+            vt = self.next()
+            if vt[0] != "word":
+                raise CobolError(f"line {vt[2]}: SEARCH index expects a name")
+            vary = {"k": "var", "name": vt[1].upper(), "line": vt[2]}
+        where = None
+        if self.at_word("WHERE"):
+            self.next()
+            where = self.parse_cond()
+        elif self.at_word("KEY") and self.peek(1)[0] == "word" \
+                and self.peek(1)[1].upper() == "IS":
+            self.next()
+            self.next()
+            where = self.parse_cond()
+        at_end = None
+        whens = []
+        body = []
+        while True:
+            t = self.peek()
+            if t[0] == "eof" or self.at_dot():
+                break
+            if t[0] == "word" and t[1].upper() == "END-SEARCH":
+                self.next()
+                break
+            if t[0] == "word" and t[1].upper() == "AT" \
+                    and self.peek(1)[0] == "word" \
+                    and self.peek(1)[1].upper() == "END":
+                self.next()
+                self.next()
+                at_end, _ = self._parse_search_body()
+                continue
+            if t[0] == "word" and t[1].upper() == "WHEN":
+                self.next()
+                c = self.parse_cond()
+                b, _ = self._parse_search_body()
+                whens.append((c, b))
+                continue
+            body.append(self.parse_stmt()[0])
+        return {"k": "search", "all": is_all, "tbl": tbl, "vary": vary,
+                "where": where, "at_end": at_end, "whens": whens,
+                "body": body, "closed": False}
+
+    def _parse_search_body(self):
+        """Statements of a SEARCH clause body: stop at a WHEN / AT END /
+        END-SEARCH header, a period, or EOF."""
+        body = []
+        while True:
+            t = self.peek()
+            if t[0] == "eof" or self.at_dot():
+                break
+            if t[0] == "word":
+                w = t[1].upper()
+                if w in ("WHEN", "END-SEARCH"):
+                    break
+                if w == "AT" and self.peek(1)[0] == "word" \
+                        and self.peek(1)[1].upper() == "END":
+                    break
+            body.append(self.parse_stmt()[0])
+        return body, False
+
+    # INITIALIZE
+    def st_initialize(self):
+        self.next()
+        dests = []
+        while not self.at_stmt_boundary():
+            dests.append(self.parse_item())
+        return {"k": "initialize", "dests": dests, "closed": False}
+
+    # -- FILE I/O (sequential, line-based records) ---------------------------
+    def _file_list(self, allow_modes=False):
+        """f1[, f2 ...] with optional INPUT/OUTPUT/EXTEND/I-O mode words."""
+        out = []
+        mode = None
+        while True:
+            t = self.peek()
+            if t[0] == "eof" or (t[0] == "op" and t[1] == "."):
+                break
+            if t[0] == "word" and t[1].upper() in ("INPUT", "OUTPUT", "I-O", "EXTEND"):
+                if not allow_modes:
+                    break
+                mode = t[1].upper()
+                self.next()
+                continue
+            if t[0] != "word":
+                break
+            out.append({"mode": mode, "file": self.ident().upper()})
+            if self.peek()[0] == "op" and self.peek()[1] == ",":
+                self.next()
+                continue
+            t2 = self.peek()
+            if t2[0] == "word" and t2[1].upper() in ("INPUT", "OUTPUT", "I-O", "EXTEND"):
+                self.next()   # trailing mode suffix, e.g. CLOSE f INPUT
+                continue
+            break
+        return out
+
+    def st_open(self):
+        self.next()
+        opens = self._file_list(allow_modes=True)
+        if not opens:
+            raise CobolError(f"line {self.peek()[2]}: OPEN expects MODE file[, file]")
+        return {"k": "open", "opens": opens, "closed": False}
+
+    def st_close(self):
+        self.next()
+        closes = self._file_list(allow_modes=True)
+        if not closes:
+            raise CobolError(f"line {self.peek()[2]}: CLOSE expects a file name")
+        return {"k": "close", "closes": [c["file"] for c in closes], "closed": False}
+
+    def st_read(self):
+        self.next()
+        fname = self.ident().upper()
+        into = None
+        if self.eat_word("INTO"):
+            into = self.parse_item()
+        atend = None
+        atend_para = None
+        notend = None
+        if self.at_word("AT"):
+            self.next()
+            self.expect_word("END")
+            t = self.peek()
+            if t[0] == "word" and t[1].upper() not in STMT_KEYWORDS:
+                # legacy bare-paragraph form: AT END eof-para (jump, no return)
+                atend_para = self.ident().upper()
+            else:
+                atend, _ = self._parse_size_body("END-READ")
+                if self.at_word("NOT") and self.peek(1)[0] == "word" \
+                        and self.peek(1)[1].upper() == "AT":
+                    self.next()
+                    self.expect_word("AT")
+                    self.expect_word("END")
+                    notend, _ = self._parse_size_body("END-READ")
+        closed = False
+        if self.at_word("END-READ"):
+            self.next()
+            closed = True
+        return {"k": "read", "file": fname, "into": into, "atend": atend,
+                "atend_para": atend_para, "notend": notend, "closed": closed}
+
+    def st_write(self):
+        self.next()
+        name = self.ident().upper()
+        frm = None
+        if self.eat_word("FROM"):
+            frm = self.parse_item()
+        closed = False
+        if self.at_word("END-WRITE"):
+            self.next()
+            closed = True
+        return {"k": "write", "name": name, "frm": frm, "closed": closed}
+
+    def st_rewrite(self):
+        self.next()
+        name = self.ident().upper()
+        if self.eat_word("FROM"):
+            raise CobolError("REWRITE ... FROM is not supported yet")
+        return {"k": "rewrite", "name": name, "frm": None, "closed": False}
+
+    # -- INSPECT -------------------------------------------------------------
+    def _inspect_scope(self):
+        """ALL / FIRST / LEADING [FIRST] / TRAILING [LAST] -> all|first|last."""
+        if self.at_word("LEADING"):
+            self.next()
+            self.eat_word("FIRST")
+            return "first"
+        if self.at_word("TRAILING"):
+            self.next()
+            self.eat_word("LAST")
+            return "last"
+        self.eat_word("ALL")
+        self.eat_word("FIRST")
+        return "all"
+
+    def st_inspect(self):
+        self.next()
+        tgt = self.parse_item()
+        clauses = []
+        while not self.at_stmt_boundary():
+            if self.eat_word("TALLYING"):
+                var = self.parse_item()
+                self.expect_word("FOR")
+                scope = self._inspect_scope()
+                pat = self.parse_item()
+                clauses.append({"op": "tally", "var": var, "scope": scope,
+                                "pat": pat})
+            elif self.at_word("REPLACING"):
+                self.next()
+                scope = self._inspect_scope()
+                pat = self.parse_item()
+                self.expect_word("BY")
+                rep = self.parse_item()
+                clauses.append({"op": "replace", "scope": scope, "pat": pat,
+                                "rep": rep})
+            else:
+                break
+        if not clauses:
+            raise CobolError("INSPECT: expected TALLYING or REPLACING clause")
+        closed = False
+        if self.at_word("END-INSPECT"):
+            self.next()
+            closed = True
+        return {"k": "inspect", "tgt": tgt, "clauses": clauses,
+                "closed": closed}
+
+    # EXIT PARAGRAPH / EXIT PROGRAM
+    def st_exit(self):
+        self.next()
+        if self.eat_word("PARAGRAPH"):
+            return {"k": "exit_paragraph", "closed": False}
+        if self.eat_word("PROGRAM") or self.eat_word("SECTION"):
+            return {"k": "stop", "closed": False}
+        return {"k": "exit_paragraph", "closed": False}
+
+    def st_continue(self):
+        self.next()
+        return {"k": "noop", "closed": False}
+
+    def st_next(self):
+        self.next()
+        self.eat_word("SENTENCE")
+        return {"k": "noop", "closed": False}
+
+
+# --------------------------------------------------------------------------
+# Code generation
+# --------------------------------------------------------------------------
+
+class CodeGen:
+    def __init__(self, parser):
+        self.p = parser
+        self.items_by_name = {}
+        for it in parser.items:
+            if it["name"] in self.items_by_name:
+                raise CobolError(f"duplicate data item {it['name']}")
+            self.items_by_name[it["name"]] = it
+        # unqualified-name fallback (real COBOL allows unique short names)
+        self.short_names = {}
+        for it in parser.items:
+            self.short_names.setdefault(it.get("short", it["name"]), []).append(it)
+        self.para_label = {}
+        for p in parser.paragraphs:
+            if p["name"]:
+                if p["name"] in self.para_label:
+                    raise CobolError(f"duplicate paragraph {p['name']}")
+                self.para_label[p["name"]] = None  # filled after id assignment
+        self.out = []          # (id, comment, [lines])
+        self._nid = 0
+
+    # -- helpers -----------------------------------------------------------
+    def item(self, ref):
+        if ref["k"] not in ("var", "sub"):
+            raise CobolError("expected a data name here")
+        it = self.items_by_name.get(ref["name"])
+        if it is None:
+            it = self._resolve_short(ref)
+        if it is None:
+            near = self._suggest(ref["name"])
+            raise CobolError(f"line {ref.get('line','?')}: unknown data item "
+                             f"{ref['name']}{near}")
+        if it["type"] == "group":
+            raise CobolError(f"{ref['name']} is a group item; move a field instead")
+        return it
+
+    def _resolve_short(self, ref):
+        """Resolve an unqualified data name (last segment of a qualified name)."""
+        cands = self.short_names.get(ref["name"], [])
+        if not cands:
+            return None
+        fields = [c for c in cands if c["type"] != "group"]
+        if len(cands) > 1 and len(fields) == 0:
+            names = ", ".join(c["name"] for c in cands[:4])
+            raise CobolError(f"line {ref.get('line','?')}: {ref['name']} is "
+                             f"ambiguous ({names}); qualify it fully")
+        if len(fields) > 1:
+            names = ", ".join(c["name"] for c in fields[:4])
+            raise CobolError(f"line {ref.get('line','?')}: {ref['name']} is "
+                             f"ambiguous ({names}); qualify it fully")
+        if len(fields) == 1:
+            return fields[0]
+
+    def _odo_field(self, odo, what="OCCURS DEPENDING ON"):
+        """Resolve the runtime-length variable of an OCCURS DEPENDING ON
+        table to its __Ctx field name."""
+        it = self.items_by_name.get(odo["var"])
+        if it is None:
+            it = self._resolve_short({"k": "var", "name": odo["var"],
+                                      "line": 0})
+        if it is None or it["type"] == "group":
+            raise CobolError(f"{what}: variable {odo['var']} not found "
+                             "(or is a group item)")
+        if it["type"] == "str":
+            raise CobolError(f"{what}: variable {odo['var']} must be "
+                             "numeric")
+        return it["field"]
+        # only a group matched -> fall through to the group error path
+        return cands[0]
+
+    def _suggest(self, name):
+        import difflib
+        close = difflib.get_close_matches(name, self.items_by_name, n=1, cutoff=0.6)
+        return f" (did you mean {close[0]}?)" if close else ""
+
+    def rust_str(self, s):
+        return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+    def _inspect_str(self, node):
+        """Rust string expression for an INSPECT pattern/replacement operand."""
+        code, t = self.expr(node)
+        if t != "str":
+            code = f"({code}).to_string()"
+        return code
+
+    # -- expressions ---------------------------------------------------------
+    def expr(self, node):
+        """Return (rust_code, rust_type) where rust_type in i64|f64|str."""
+        k = node["k"]
+        if k == "num":
+            if isinstance(node["v"], float):
+                return f"({node['v']}f64)", "f64"
+            return f"({node['v']}i64)", "i64"
+        if k == "str":
+            return f"{self.rust_str(node['v'])}", "str"
+        if k == "var":
+            it = self.item(node)
+            return f"ctx.{it['field']}", it["type"]
+        if k == "sub":
+            it = self.item(node)
+            if not it.get("occurs"):
+                raise CobolError(f"{node['name']}: subscripted item has no "
+                                 "OCCURS clause")
+            ic, ity = self.expr(node["idx"])
+            if ity == "str":
+                raise CobolError(f"{node['name']}: subscript must be numeric")
+            idx = f"(({ic}) - 1) as usize"
+            guard = ""
+            odo = it.get("odo")
+            if odo:
+                of = self._odo_field(odo, node["name"])
+                guard = (f".filter(|_| ({ic}) >= 1 "
+                         f"&& ({ic}) <= (ctx.{of} as i64))")
+            if it["type"] == "str":
+                return (f"(ctx.{it['field']}.get({idx}){guard}"
+                        f".cloned().unwrap_or_default())"), "str"
+            if it["type"] == "f64":
+                return (f"(ctx.{it['field']}.get({idx}){guard}"
+                        f".copied().unwrap_or(0.0))"), "f64"
+            return (f"(ctx.{it['field']}.get({idx}){guard}"
+                    f".copied().unwrap_or(0))"), "i64"
+        if k == "neg":
+            c, t = self.expr(node["op"])
+            return f"(-{c})", t
+        if k == "bin":
+            lc, lt = self.expr(node["l"])
+            rc, rt = self.expr(node["r"])
+            if lt == "f64" and rt == "f64":
+                return f"({lc} {node['op']} {rc})", "f64"
+            if "f64" in (lt, rt):
+                if lt == "i64":
+                    lc = f"({lc} as f64)"
+                if rt == "i64":
+                    rc = f"({rc} as f64)"
+                return f"({lc} {node['op']} {rc})", "f64"
+            if node["op"] == "/":
+                return f"({lc} / {rc})", "i64"
+            return f"({lc} {node['op']} {rc})", "i64"
+        if k == "cmp":
+            lc, lt = self.expr(node["l"])
+            rc, rt = self.expr(node["r"])
+            return self.cmp_code(lc, lt, node["op"], rc, rt), "bool"
+        if k == "not":
+            inner = self.cond(node["c"])
+            return f"(!({inner}))", "bool"
+        if k == "cond":
+            return self.cond(node), "bool"
+        raise CobolError(f"cannot compile expression node {k!r}")
+
+    def cond(self, c):
+        parts = []
+        for idx, cl in enumerate(c["clauses"]):
+            if idx:
+                op = c["ops"][idx-1]
+                parts.append(" && " if op == "AND" else " || ")
+            s = self.clause(cl)
+            parts.append(s)
+        return "".join(parts)
+
+    def clause(self, cl):
+        k = cl["k"]
+        if k == "not":
+            return f"(!({self.cond(cl['c']) if cl['c']['k']=='cond' else self.clause(cl['c'])}))"
+        if k == "cmp":
+            lc, lt = self.expr(cl["l"])
+            rc, rt = self.expr(cl["r"])
+            return self.cmp_code(lc, lt, cl["op"], rc, rt)
+        return self.truthy(cl)
+
+    def cmp_code(self, lc, lt, op, rc, rt):
+        """Compare two Rust code fragments with COBOL semantics."""
+        if lt == "str" or rt == "str":
+            # COBOL pads the shorter operand with spaces before comparing
+            sa, sb = f"&({lc})", f"&({rc})"
+            return {
+                "=":  f"(scmp({sa}, {sb}) == std::cmp::Ordering::Equal)",
+                "<>": f"(scmp({sa}, {sb}) != std::cmp::Ordering::Equal)",
+                "<":  f"(scmp({sa}, {sb}) == std::cmp::Ordering::Less)",
+                ">":  f"(scmp({sa}, {sb}) == std::cmp::Ordering::Greater)",
+                "<=": f"(scmp({sa}, {sb}) != std::cmp::Ordering::Greater)",
+                ">=": f"(scmp({sa}, {sb}) != std::cmp::Ordering::Less)",
+            }[op]
+        if "f64" in (lt, rt):
+            if lt == "i64":
+                lc = f"({lc} as f64)"
+            if rt == "i64":
+                rc = f"({rc} as f64)"
+        rop = {"=": "==", "<>": "!="}.get(op, op)
+        return f"({lc} {rop} {rc})"
+
+    # -- truthiness of a bare expression clause -------------------------------
+    def truthy(self, cl):
+        code, t = self.expr(cl)
+        if t == "bool":
+            return code
+        if t == "i64":
+            return f"({code} != 0)"
+        if t == "f64":
+            return f"({code} != 0.0)"
+        return f"(!{code}.trim().is_empty())"
+
+    def store(self, d, value, vtype, it=None):
+        """Assignment lines for destination node d: plain var or TBL(i).
+        Out-of-range subscripts are silent no-ops (COBOL-undefined)."""
+        it = it if it is not None else self.item(d)
+        if d.get("k") != "sub":
+            return [f"ctx.{it['field']} = {self.conv(value, vtype, it)};"]
+        if not it.get("occurs"):
+            raise CobolError(f"{d['name']}: subscripted item has no OCCURS")
+        ic, ity = self.expr(d["idx"])
+        if ity == "str":
+            raise CobolError(f"{d['name']}: subscript must be numeric")
+        odo = it.get("odo")
+        if odo:
+            of = self._odo_field(odo, d["name"])
+            guard = f"({ic}) >= 1 && ({ic}) <= (ctx.{of} as i64)"
+            return [f"let __v0 = ({value});",
+                    f"let __si = (({ic}) - 1) as usize;",
+                    f"if {guard} {{",
+                    f"    if let Some(__e) = ctx.{it['field']}.get_mut(__si) "
+                    f"{{ *__e = {self.conv('__v0', vtype, it)}; }}",
+                    f"}}"]
+        return [f"let __v0 = ({value});",
+                f"let __si = (({ic}) - 1) as usize;",
+                f"if let Some(__e) = ctx.{it['field']}.get_mut(__si) "
+                f"{{ *__e = {self.conv('__v0', vtype, it)}; }}"]
+
+    def _apply_rounded(self, val, t, dest_it):
+        """COBOL ROUNDED: round the result to the destination's precision
+        (half away from zero) BEFORE storing/truncating."""
+        dt = dest_it.get("type")
+        if dt == "f64":
+            p = 10 ** dest_it.get("dec", 0)
+            return f"(((( {val}) as f64) * {p}.0).round() / {p}.0)", "f64"
+        if dt == "i64":
+            return f"(( {val}) as f64).round()", "f64"
+        return val, t
+
+    def conv(self, code, st, dest):
+        """Convert a value of type st to the type of data item `dest`."""
+        dt = dest["type"]
+        if dt == "str":
+            if st == "str":
+                return f"pad_str({code}, {dest['len']})"
+            if st == "i64":
+                return f"({code}.to_string())"
+            return f"fmt_f64({code}, {dest['dec']})"
+        if dt == "i64":
+            if st == "i64":
+                return code
+            if st == "f64":
+                return f"({code} as i64)"
+            return f"({code}.trim().parse::<i64>().unwrap_or(0))"
+        # f64
+        if st == "i64":
+            return f"({code} as f64)"
+        if st == "f64":
+            return code
+        return f"({code}.trim().parse::<f64>().unwrap_or(0.0))"
+
+    def unify(self, ca, ta, cb, tb):
+        """Combine two numeric exprs to a common type. Returns (ca, cb, type)."""
+        if ta == "f64" and tb == "f64":
+            return ca, cb, "f64"
+        if "f64" in (ta, tb):
+            if ta == "i64":
+                ca = f"({ca} as f64)"
+            if tb == "i64":
+                cb = f"({cb} as f64)"
+            return ca, cb, "f64"
+        return ca, cb, "i64"
+
+    # -- id assignment -------------------------------------------------------
+    def assign_ids(self):
+        nxt = 0
+        for p in self.p.paragraphs:
+            p["start"] = nxt
+            nxt = self._assign_body(p["body"], nxt)
+            p["end"] = nxt
+            nxt += 1
+        for name in self.para_label:
+            self.para_label[name] = None
+        for p in self.p.paragraphs:
+            if p["name"]:
+                self.para_label[p["name"]] = p["start"]
+
+    def _assign_body(self, stmts, nid):
+        for s in stmts:
+            nid = self._assign_one(s, nid)
+        return nid
+
+    def _assign_one(self, s, nid):
+        s["id"] = nid
+        nid += 1
+        k = s["k"]
+        if k == "if":
+            s["then_id"] = nid
+            nid = self._assign_body(s["then"], nid)
+            s["else_id"] = nid
+            if s.get("else"):
+                nid = self._assign_body(s["else"], nid)
+            s["end_id"] = nid
+        elif k == "perform_until":
+            s["body_start"] = nid
+            nid = self._assign_body(s["body"], nid)
+            if s.get("test_after"):
+                s["check_id"] = nid
+                nid += 1
+            s["exit_id"] = nid
+        elif k == "perform_times":
+            if s.get("body"):
+                s["body_start"] = nid
+                nid = self._assign_body(s["body"], nid)
+            s["check_id"] = nid
+            nid += 1
+        elif k == "perform_varying":
+            if s.get("body"):
+                s["body_start"] = nid
+                nid = self._assign_body(s["body"], nid)
+                s["inc_id"] = nid
+                nid += 1
+            else:
+                # empty body: increment label doubles as body start
+                s["body_start"] = nid
+                s["inc_id"] = nid
+                nid += 1
+            s["exit_id"] = nid   # not consumed: exit falls into next stmt
+        elif k == "search":
+            # found label = first body stmt; each WHEN label = first stmt
+            # of its body; AT END body gets its own labels. All end by
+            # falling through to the statement's ft.
+            if s.get("body"):
+                s["found_id"] = nid
+                nid = self._assign_body(s["body"], nid)
+            else:
+                s["found_id"] = None
+            s["when_ids"] = []
+            for c, b in s.get("whens", []):
+                if not b:
+                    raise CobolError("SEARCH WHEN clause has an empty body")
+                s["when_ids"].append(nid)
+                nid = self._assign_body(b, nid)
+            if s.get("at_end"):
+                s["atend_id"] = nid
+                nid = self._assign_body(s["at_end"], nid)
+        elif k == "read":
+            if s.get("atend"):
+                s["atend_id"] = nid
+                nid = self._assign_body(s["atend"], nid)
+            if s.get("notend"):
+                s["notend_id"] = nid
+                nid = self._assign_body(s["notend"], nid)
+        elif k in ("string", "unstring"):
+            # ON/NOT ON SIZE ERROR bodies get their own labels right after
+            # the statement; they end by falling through to the statement's ft.
+            if s.get("onsize"):
+                s["onsize_id"] = nid
+                nid = self._assign_body(s["onsize"], nid)
+            if s.get("notonsize"):
+                s["notonsize_id"] = nid
+                nid = self._assign_body(s["notonsize"], nid)
+        elif k == "perform_thru":
+            names = [p["name"] for p in self.p.paragraphs]
+            if s["start"] not in names or s["end"] not in names:
+                known = ", ".join(n for n in names if n) or "(none)"
+                raise CobolError(f"PERFORM THRU: paragraph not found "
+                                 f"(known: {known})")
+            si = names.index(s["start"])
+            ei = names.index(s["end"])
+            if ei < si:
+                raise CobolError("PERFORM THRU: end paragraph precedes start")
+            # segments occupy ids base..base+n-1; the first id was already
+            # consumed by the s["id"] = nid; nid += 1 at the top of this fn
+            nid += ei - si
+        return nid
+
+    # -- statement emission ----------------------------------------------------
+    def L(self, sid, comment, lines):
+        if isinstance(lines, str):
+            lines = [lines]
+        self.out.append((sid, comment, lines))
+
+    def compile(self):
+        # drop empty implicit paragraphs (no name, no statements)
+        self.p.paragraphs = [p for p in self.p.paragraphs
+                             if p["body"] or p["name"]]
+        self.assign_ids()
+        paras = self.p.paragraphs
+        for idx, p in enumerate(paras):
+            self.emit_stmts(p["body"], p["end"])
+            if idx + 1 < len(paras):
+                nxt = paras[idx + 1]["start"]
+                ret = (f"if let Some(r) = ret_stack.pop() {{ pc = r; }} "
+                       f"else {{ pc = {nxt}; }}")
+            else:
+                ret = (f"if let Some(r) = ret_stack.pop() {{ pc = r; }} "
+                       f"else {{ pc = usize::MAX; }}")
+            self.L(p["end"], f"<end of {p['name'] or 'implicit main'}>", ret)
+        self.out.sort(key=lambda e: e[0])
+        return self.render()
+
+    def emit_stmts(self, stmts, fallthrough):
+        for i, s in enumerate(stmts):
+            last = i == len(stmts) - 1
+            if last:
+                # A compound statement's exit jumps are baked into its end/exit
+                # labels; retarget them at this block's fallthrough so loops
+                # (and paragraph ends) work when the compound stmt is last.
+                if s["k"] == "if":
+                    s["end_id"] = fallthrough
+                elif s["k"] == "perform_until":
+                    s["exit_id"] = fallthrough
+                self.emit_stmt(s, fallthrough)
+            else:
+                # fallthrough is the *next statement's* id: compound nodes
+                # (if/perform_times) consume extra ids for their inner labels
+                self.emit_stmt(s, stmts[i + 1]["id"])
+
+    def emit_stmt(self, s, ft):
+        k = s["k"]
+        i = s["id"]
+        if k == "move":
+            srcs = [self.expr(x) for x in s["srcs"]]
+            lines = []
+            for j, d in enumerate(s["dests"]):
+                dit = self.item(d)
+                sc, st = srcs[0] if len(srcs) == 1 else srcs[j]
+                lines.extend(self.store(d, sc, st, dit))
+            lines.append(f"pc = {ft};")
+            self.L(i, "MOVE ... TO ...", lines)
+
+        elif k in ("add", "subtract"):
+            terms = [self.expr(t) for t in s["terms"]]
+            acc, acc_t = terms[0]
+            for cb, tb in terms[1:]:
+                ca, cb2, t = self.unify(acc, acc_t, cb, tb)
+                op = "+" if k == "add" else "-"
+                acc, acc_t = f"({ca} {op} {cb2})", t
+            mode = s.get("mode", "to")
+            if s.get("giving"):
+                git = self.item(s["giving"])
+                gc, gt = self.expr(s["dest"])
+                ca, gc2, t = self.unify(acc, acc_t, gc, gt)
+                val = f"({ca} + {gc2})" if k == "add" else f"({gc2} - {ca})"
+                if s.get("rounded"):
+                    val, t = self._apply_rounded(val, t, git)
+                lines = self.store(s["giving"], val, t, git) + [f"pc = {ft};"]
+                self.L(i, f"{k.upper()} ... GIVING", lines)
+            else:
+                dit = self.item(s["dest"])
+                dc, dt = self.expr(s["dest"])
+                ca, dc2, t = self.unify(acc, acc_t, dc, dt)
+                if k == "add" or mode == "to":
+                    val = f"({ca} + {dc2})"
+                else:
+                    val = f"({dc2} - {ca})"   # SUBTRACT a FROM b
+                expr_t = "f64" if "f64" in (t,) else "i64"
+                if s.get("rounded"):
+                    val, expr_t = self._apply_rounded(val, expr_t, dit)
+                lines = self.store(s["dest"], val, expr_t, dit) + [f"pc = {ft};"]
+                self.L(i, f"{k.upper()} ... {'TO' if mode == 'to' else 'FROM'}", lines)
+
+        elif k == "multiply":
+            ac, at = self.expr(s["a"])
+            bc, bt = self.expr(s["b"])
+            ac, bc, t = self.unify(ac, at, bc, bt)
+            if s.get("giving"):
+                git = self.item(s["giving"])
+                mv = f"({ac} * {bc})"
+                if s.get("rounded"):
+                    mv, t = self._apply_rounded(mv, t, git)
+                lines = self.store(s["giving"], mv, t, git) + [f"pc = {ft};"]
+            else:
+                bit = self.item(s["b"])
+                lines = self.store(s["b"], f"({ac} * {bc})", t, bit) + [f"pc = {ft};"]
+            self.L(i, "MULTIPLY ... BY ...", lines)
+
+        elif k == "divide":
+            ac, at = self.expr(s["a"])
+            bc, bt = self.expr(s["b"])
+            ac, bc, t = self.unify(ac, at, bc, bt)
+            git = self.item(s["giving"])
+            dv = f"({ac} / {bc})"
+            if s.get("rounded"):
+                dv, t = self._apply_rounded(dv, t, git)
+            lines = self.store(s["giving"], dv, t, git) + [f"pc = {ft};"]
+            self.L(i, "DIVIDE ... GIVING", lines)
+
+        elif k == "compute":
+            dit = self.item(s["dest"])
+            ec, et = self.expr(s["expr"])
+            if s.get("rounded"):
+                ec, et = self._apply_rounded(ec, et, dit)
+            lines = self.store(s["dest"], ec, et, dit) + [f"pc = {ft};"]
+            self.L(i, "COMPUTE", lines)
+
+        elif k == "search":
+            tblit = self.item(s["tbl"])
+            if not tblit.get("occurs"):
+                raise CobolError("SEARCH: target item has no OCCURS clause")
+            vit = None
+            if s.get("vary"):
+                vit = self.item(s["vary"])
+                if vit["type"] == "str":
+                    raise CobolError("SEARCH: VARYING index must be numeric")
+            if not s["whens"] and not s.get("where") and not s.get("body"):
+                raise CobolError("SEARCH: nothing to do (no body/WHEN)")
+            found_tgt = s["found_id"] if s.get("body") else ft
+            head = [f"let __n = ctx.{tblit['field']}.len() as i64;",
+                    "let mut __i = 0i64;",
+                    "let mut __found = usize::MAX;"]
+            test = []
+            if vit is not None:
+                test.append(f"ctx.{vit['field']} = __i + 1;")
+            branches = []
+            for (c, _b), wid in zip(s["whens"], s["when_ids"]):
+                branches.append(f"if ({self.cond(c)}) "
+                                f"{{ __found = {wid}; break; }}")
+            if s.get("where"):
+                branches.append(f"if ({self.cond(s['where'])}) "
+                                f"{{ __found = {found_tgt}; break; }}")
+            elif not s["whens"] and s.get("body"):
+                branches.append(f"__found = {found_tgt}; break;")
+            if branches:
+                test.append(" else ".join(branches))
+            test.append("__i += 1;")
+            notft = s["atend_id"] if s.get("at_end") else ft
+            tail = (f"if __found != usize::MAX {{ pc = __found; }} "
+                    f"else {{ pc = {notft}; }}")
+            self.L(i, "SEARCH" + (" ALL" if s.get("all") else ""),
+                   head + ["while __i < __n {"] + test + ["}", tail])
+            if s.get("body"):
+                self.emit_stmts(s["body"], ft)
+            for b in s["whens"]:
+                self.emit_stmts(b[1], ft)
+            if s.get("at_end"):
+                self.emit_stmts(s["at_end"], ft)
+
+        elif k == "accept":
+            if s["unit"] != "DATE":
+                raise CobolError("ACCEPT ... FROM supports only DATE (v1)")
+            dit = self.item(s["dest"])
+            if dit["type"] == "i64":
+                lines = [f"ctx.{dit['field']} = __today().parse().unwrap_or(0);"]
+            elif dit["type"] == "str":
+                lines = [f"ctx.{dit['field']} = pad_str(__today(), "
+                         f"{dit['len']});"]
+            else:
+                raise CobolError("ACCEPT FROM DATE: destination must be "
+                                 "PIC 9 or PIC X")
+            lines.append(f"pc = {ft};")
+            self.L(i, "ACCEPT FROM DATE", lines)
+
+        elif k == "display":
+            fmt, args = [], []
+            for it in s["items"]:
+                code, t = self.expr(it)
+                ed = None
+                if it["k"] in ("var", "sub"):
+                    ed = (self.item(it).get("picinfo") or {}).get("edit")
+                if t == "str":
+                    fmt.append("{}")
+                    args.append(code + (".trim_end()" if it["k"] in ("var", "sub") else ""))
+                elif ed is not None:
+                    fmt.append("{}")
+                    num = f"({code}) as f64" if t == "i64" else code
+                    args.append(f'__edit_fmt({num}, "{ed}")')
+                elif t == "i64":
+                    fmt.append("{}")
+                    args.append(code)
+                else:
+                    dec = (self.item(it)["dec"] if it["k"] in ("var", "sub")
+                           else it.get("dec", 0))
+                    fmt.append("{:.%d}" % dec)
+                    args.append(code)
+            lines = ['println!("%s", %s);' % ("".join(fmt), ", ".join(args)),
+                     f"pc = {ft};"]
+            self.L(i, "DISPLAY", lines)
+
+        elif k == "if":
+            c = self.cond(s["cond"])
+            else_target = s["else_id"] if s.get("else") else s["end_id"]
+            self.L(i, "IF", f"if {c} {{ pc = {s['then_id']}; }} "
+                            f"else {{ pc = {else_target}; }}")
+            self.emit_stmts(s["then"], s["end_id"])
+            if s.get("else"):
+                self.emit_stmts(s["else"], s["end_id"])
+
+        elif k == "perform_until":
+            c = self.cond(s["cond"])
+            if s.get("test_after"):
+                # entry jumps straight into the body; the check lives at its
+                # own label so the body always runs at least once.
+                self.L(i, "PERFORM UNTIL (test after)",
+                       f"pc = {s['body_start']};")
+                self.emit_stmts(s["body"], s["check_id"])
+                self.L(s["check_id"], "PERFORM UNTIL check",
+                       f"if !({c}) {{ pc = {s['body_start']}; }} "
+                       f"else {{ pc = {s['exit_id']}; }}")
+            else:
+                self.L(i, "PERFORM UNTIL",
+                       f"if {c} {{ pc = {s['exit_id']}; }} else {{ pc = {s['body_start']}; }}")
+                self.emit_stmts(s["body"], i)
+
+        elif k == "perform_times":
+            cc, _ct = self.expr(s["count"])
+            if s.get("para"):
+                target = self.para_label.get(s["para"])
+                if target is None:
+                    names = ", ".join(self.para_label) or "(none)"
+                    raise CobolError(f"paragraph {s['para']} not found "
+                                     f"(known: {names})")
+                chk = s["check_id"]
+                # entry: guard against PERFORM 0 TIMES
+                self.L(i, f"PERFORM {s['para']} {cc} TIMES",
+                       f"let t0 = ({cc}) as i64; "
+                       f"if t0 > 0 {{ times.push(t0); ret_stack.push({chk}); "
+                       f"pc = {target}; }} else {{ pc = {ft}; }}")
+                self.L(chk, "PERFORM TIMES check",
+                       f"let t = times.pop().unwrap(); "
+                       f"if t > 1 {{ times.push(t - 1); ret_stack.push({chk}); "
+                       f"pc = {target}; }} else {{ pc = {ft}; }}")
+            else:
+                bs = s["body_start"]
+                self.L(i, f"PERFORM {cc} TIMES",
+                       f"let t0 = ({cc}) as i64; "
+                       f"if t0 > 0 {{ times.push(t0); pc = {bs}; }} "
+                       f"else {{ pc = {ft}; }}")
+                self.emit_stmts(s["body"], s["check_id"])
+                self.L(s["check_id"], "PERFORM TIMES check",
+                       f"let t = times.pop().unwrap(); "
+                       f"if t > 1 {{ times.push(t - 1); pc = {bs}; }} "
+                       f"else {{ pc = {ft}; }}")
+
+        elif k == "perform_varying":
+            c = self.cond(s["cond"])
+            vit = self.item(s["var"])
+            ic, it = self.expr(s["init"])
+            if s.get("test_after"):
+                self.L(i, "PERFORM VARYING (test after)",
+                       self.store(s["var"], ic, it, vit)
+                       + [f"pc = {s['body_start']};"])
+                step_test = (f"if !({c}) {{ pc = {s['body_start']}; }} "
+                             f"else {{ pc = {s['exit_id']}; }}")
+            else:
+                self.L(i, "PERFORM VARYING",
+                       self.store(s["var"], ic, it, vit)
+                       + [f"if {c} {{ pc = {s['exit_id']}; }} "
+                        f"else {{ pc = {s['body_start']}; }}"])
+                step_test = (f"if {c} {{ pc = {s['exit_id']}; }} "
+                             f"else {{ pc = {s['body_start']}; }}")
+            self.emit_stmts(s["body"], s["inc_id"])
+            stc, stt = self.expr(s["step"])
+            dc, dt = self.expr(s["var"])
+            ca, cb, t = self.unify(dc, dt, stc, stt)
+            # Increment label carries its OWN check: jumping back to label `i`
+            # would re-run the init and reset the variable every iteration.
+            self.L(s["inc_id"], "PERFORM VARYING step",
+                   self.store(s["var"], f"({ca} + {cb})", t, vit)
+                   + [step_test])
+
+        elif k == "string":
+            dit = self.item(s["dest"])
+            if dit["type"] != "str":
+                raise CobolError("STRING INTO target must be a PIC X field")
+            lines = ["let mut __sb = String::new();"]
+            for (src, delim) in s["parts"]:
+                code, t = self.expr(src)
+                # always clone: ctx fields are String (not Copy) and must not move
+                code = f"({code}).to_string()"
+                if delim:
+                    code = (f"{{ let __v = {code}; "
+                            f"match __v.find({self.rust_str(delim)}) {{ "
+                            f"Some(__p) => __v[..__p].to_string(), "
+                            f"None => __v }} }}")
+                lines.append(f"__sb.push_str(&({code}));")
+            lines.append(f"let __ovf = __sb.chars().count() > {dit['len']};")
+            lines.append(f"ctx.{dit['field']} = pad_str(&__sb, {dit['len']});")
+            if s.get("onsize") or s.get("notonsize"):
+                on_t = s["onsize_id"] if s.get("onsize") else ft
+                not_t = s["notonsize_id"] if s.get("notonsize") else ft
+                lines.append(f"if __ovf {{ pc = {on_t}; }} else {{ pc = {not_t}; }}")
+            else:
+                lines.append(f"pc = {ft};")
+            self.L(i, "STRING", lines)
+            if s.get("onsize"):
+                self.emit_stmts(s["onsize"], ft)
+            if s.get("notonsize"):
+                self.emit_stmts(s["notonsize"], ft)
+
+        elif k == "unstring":
+            code, t = self.expr(s["src"])
+            if t != "str":
+                code = f"({code}).to_string()"
+            ditems = [self.item(d) for d in s["dests"]]
+            lines = [f"let mut __rest = ({code}).to_string();",
+                     "let mut __parts: Vec<String> = Vec::new();"]
+            if s["delim"]:
+                d = self.rust_str(s["delim"])
+                lines += [
+                    f"while !__rest.is_empty() {{",
+                    f"    match __rest.find({d}) {{",
+                    f"        Some(__p) => {{ __parts.push(__rest[..__p].to_string());",
+                    f"            __rest = __rest[__p + {d}.chars().count()..].to_string(); }}",
+                    f"        None => {{ __parts.push(__rest.clone()); __rest = String::new(); }}",
+                    f"    }}",
+                    f"}}",
+                ]
+            else:
+                lines.append("if !__rest.is_empty() { __parts.push(__rest); }")
+            for idx, dit in enumerate(ditems):
+                if dit["type"] == "str":
+                    lines.append(
+                        f"if let Some(__p) = __parts.get({idx}) {{ "
+                        f"ctx.{dit['field']} = pad_str(__p, {dit['len']}); }}")
+                else:
+                    rt = "i64" if dit["type"] == "i64" else "f64"
+                    lines.append(
+                        f"if let Some(__p) = __parts.get({idx}) {{ "
+                        f"ctx.{dit['field']} = "
+                        f"__p.trim().parse::<{rt}>().unwrap_or_default(); }}")
+            if s["count"] is not None:
+                cit = self.item(s["count"])
+                cnt_code = "std::cmp::min(__parts.len(), %d) as i64" % len(ditems)
+                lines.append("ctx.%s = %s;" % (cit["field"],
+                                                self.conv(cnt_code, "i64", cit)))
+            if s.get("counts"):
+                # COUNTS IN c1 c2 ...: 1 for each dest that received data
+                for idx, cnode in enumerate(s["counts"]):
+                    cit = self.item(cnode)
+                    cnt_code = ("(if %d < __parts.len() { 1 } else { 0 }) as i64"
+                                % idx)
+                    lines.append("ctx.%s = %s;" % (cit["field"],
+                                                    self.conv(cnt_code, "i64", cit)))
+            # overflow: more parts than receivers, or a part too long for its dest
+            ovf = [f"__parts.len() > {len(ditems)}"]
+            for idx, dit in enumerate(ditems):
+                if dit["type"] == "str":
+                    ovf.append("__parts.get(%d).map_or(false, |__q| "
+                               "__q.chars().count() > %d)" % (idx, dit["len"]))
+            lines.append("let __ovf = %s;" % " || ".join(ovf))
+            if s.get("onsize") or s.get("notonsize"):
+                on_t = s["onsize_id"] if s.get("onsize") else ft
+                not_t = s["notonsize_id"] if s.get("notonsize") else ft
+                lines.append(f"if __ovf {{ pc = {on_t}; }} else {{ pc = {not_t}; }}")
+            else:
+                lines.append(f"pc = {ft};")
+            self.L(i, "UNSTRING", lines)
+            if s.get("onsize"):
+                self.emit_stmts(s["onsize"], ft)
+            if s.get("notonsize"):
+                self.emit_stmts(s["notonsize"], ft)
+
+        elif k == "perform_thru":
+            # Desugar into a chain of paragraph calls: each perform_call
+            # pushes i+1 as its return address, which is exactly the next
+            # segment's label, so the last segment returns to ft.
+            names = [p["name"] for p in self.p.paragraphs]
+            si = names.index(s["start"])
+            ei = names.index(s["end"])
+            base = s["id"]
+            for n, nm in enumerate(names[si:ei + 1]):
+                self.emit_stmt({"k": "perform_call", "para": nm,
+                                "closed": False, "id": base + n},
+                               base + n + 1)
+
+        elif k == "perform_call":
+            target = self.para_label.get(s["para"])
+            if target is None:
+                names = ", ".join(self.para_label) or "(none)"
+                raise CobolError(f"paragraph {s['para']} not found (known: {names})")
+            self.L(i, f"PERFORM {s['para']}",
+                   f"ret_stack.push({i + 1}); pc = {target};")
+
+        elif k == "goto":
+            target = self.para_label.get(s["para"])
+            if target is None:
+                names = ", ".join(self.para_label) or "(none)"
+                raise CobolError(f"paragraph {s['para']} not found (known: {names})")
+            self.L(i, f"GO TO {s['para']}", f"pc = {target};")
+
+        elif k == "exit_paragraph":
+            self.L(i, "EXIT PARAGRAPH",
+                   f"if let Some(r) = ret_stack.pop() {{ pc = r; }} else {{ pc = {ft}; }}")
+
+        elif k == "stop":
+            self.L(i, "STOP RUN", "pc = usize::MAX;")
+
+        elif k == "inspect":
+            tit = self.item(s["tgt"])
+            if tit["type"] != "str":
+                raise CobolError("INSPECT target must be a PIC X field")
+            lines = []
+            for cl in s["clauses"]:
+                p = self._inspect_str(cl["pat"])
+                if cl["op"] == "replace":
+                    r = self._inspect_str(cl["rep"])
+                    if cl["scope"] == "all":
+                        lines.append(
+                            "{ let __p = %s; let __r = %s; "
+                            "ctx.%s = ctx.%s.replace(__p, __r); }" % (p, r,
+                                                           tit["field"],
+                                                           tit["field"]))
+                    else:
+                        fn = "find" if cl["scope"] == "first" else "rfind"
+                        lines.append(
+                            "{ let __p = %s; let __r = %s; "
+                            "let __s = ctx.%s.clone(); "
+                            "match __s.%s(__p) { "
+                            "Some(__i) => ctx.%s = format!(\"{}{}{}\", "
+                            "&__s[..__i], __r, &__s[__i + __p.len()..]), "
+                            "None => {} } }" % (p, r, tit["field"], fn,
+                                                tit["field"]))
+                else:  # tally
+                    cit = self.item(cl["var"])
+                    if cl["scope"] == "all":
+                        cnt = "ctx.%s.matches(&(%s)).count() as i64" % (
+                            tit["field"], p)
+                    elif cl["scope"] == "first":
+                        cnt = "i64::from(ctx.%s.starts_with(&(%s)))" % (
+                            tit["field"], p)
+                    else:
+                        cnt = "i64::from(ctx.%s.ends_with(&(%s)))" % (
+                            tit["field"], p)
+                    lines.append("ctx.%s = %s;" % (cit["field"],
+                                                   self.conv(cnt, "i64", cit)))
+            lines.append(f"pc = {ft};")
+            self.L(i, "INSPECT", lines)
+
+        elif k == "initialize":
+            lines = []
+            for d in s["dests"]:
+                dit = self.item(d)
+                if dit.get("occurs"):
+                    if dit["type"] == "str":
+                        dflt = f'pad_str("", {dit["len"]})'
+                    elif dit["type"] == "f64":
+                        dflt = "0.0"
+                    else:
+                        dflt = "0"
+                    if d.get("k") == "sub":
+                        lines.extend(self.store(d, dflt, dit["type"], dit))
+                    else:
+                        lines.append(f"ctx.{dit['field']} = "
+                                     f"vec![{dflt}; {dit['occurs']}];")
+                    continue
+                if dit["type"] == "str":
+                    lines.append(f"ctx.{dit['field']} = pad_str(\"\", {dit['len']});")
+                elif dit["type"] == "f64":
+                    lines.append(f"ctx.{dit['field']} = 0.0;")
+                else:
+                    lines.append(f"ctx.{dit['field']} = 0;")
+            lines.append(f"pc = {ft};")
+            self.L(i, "INITIALIZE", lines)
+
+        elif k in ("open", "close", "read", "write", "rewrite"):
+            lines = self._emit_fileio(s, i, ft)
+            self.L(i, s["k"].upper(), lines)
+            if s["k"] == "read":
+                if s.get("atend"):
+                    self.emit_stmts(s["atend"], ft)
+                if s.get("notend"):
+                    self.emit_stmts(s["notend"], ft)
+
+        elif k == "noop":
+            self.L(i, "(continuation)", f"pc = {ft};")
+
+        else:
+            raise CobolError(f"internal: cannot emit {k!r}")
+
+    # -- file I/O codegen ----------------------------------------------------
+    def _fd(self, name, what):
+        fd = self.p.files.get(name)
+        if fd is None:
+            known = ", ".join(self.p.files) or "(no FDs)"
+            raise CobolError(f"{what}: unknown file {name} (known: {known})")
+        return fd
+
+    def _emit_fileio(self, s, i, ft):
+        k = s["k"]
+        lines = []
+        if k == "open":
+            for o in s["opens"]:
+                fd = self._fd(o["file"], "OPEN")
+                mode = o["mode"]
+                if mode not in ("INPUT", "OUTPUT", "I-O", "EXTEND"):
+                    raise CobolError(f"OPEN: mode {mode} required before file "
+                                     f"{o['file']}")
+                m = mode.lower().replace("-", "")
+                read_existing = m in ("input", "extend", "io")
+                lines.append(
+                    '__files.insert(%s.to_string(), __FileState {\n'
+                    '    path: %s.to_string(), mode: %s.to_string(),\n'
+                    '    lines: %s, idx: 0, dirty: %s });'
+                    % (self.rust_str(o["file"]), self.rust_str(fd["path"]),
+                       self.rust_str(m),
+                       "__read_lines(%s)" % self.rust_str(fd["path"]) if read_existing
+                       else "Vec::new()",
+                       "false" if m == "input" else "true"))
+            lines.append(f"pc = {ft};")
+        elif k == "close":
+            for fname in s["closes"]:
+                self._fd(fname, "CLOSE")
+                lines.append(
+                    'if let Some(__f) = __files.remove(%s) {\n'
+                    '    if __f.dirty {\n'
+                    '        let mut __out = __f.lines.join("\\n");\n'
+                    '        if !__out.is_empty() { __out.push(\'\\n\'); }\n'
+                    '        let _ = std::fs::write(&__f.path, __out);\n'
+                    '    }\n}' % self.rust_str(fname))
+            lines.append(f"pc = {ft};")
+        elif k == "read":
+            fd = self._fd(s["file"], "READ")
+            it = self.item(s["into"]) if s.get("into") else fd["rec"]
+            if it["type"] != "str":
+                raise CobolError("READ INTO target must be a PIC X field")
+            if s.get("atend_para"):
+                lab = self.para_label.get(s["atend_para"])
+                if lab is None:
+                    raise CobolError(f"READ AT END: paragraph "
+                                     f"{s['atend_para']} not found "
+                                     f"(known: {', '.join(self.para_label) or '(none)'})")
+                at_t = lab
+            else:
+                at_t = s["atend_id"] if s.get("atend") else ft
+            ok_t = s["notend_id"] if s.get("notend") else ft
+            lines.append(
+                'match __files.get_mut(%s) {\n'
+                '    Some(__f) if (__f.mode == "input" || __f.mode == "io") && __f.idx < __f.lines.len() => {\n'
+                '        let __line = __f.lines[__f.idx].clone();\n'
+                '        __f.idx += 1;\n'
+                '        ctx.%s = pad_str(&__line, %d);\n'
+                '        pc = %d;\n'
+                '    }\n'
+                '    _ => { pc = %d; }\n'
+                '}' % (self.rust_str(s["file"]), it["field"], it["len"], ok_t, at_t))
+        elif k in ("write", "rewrite"):
+            verb = k.upper()
+            if s.get("frm"):
+                raise CobolError(f"{verb} ... FROM is not supported yet")
+            if s["name"] in self.p.files:
+                raise CobolError(f"{verb} expects a record name, not file {s['name']}")
+            it = self.items_by_name.get(s["name"])
+            fd = None
+            for cand in self.p.files.values():
+                if cand["rec"] is it:
+                    fd = cand
+                    break
+            if fd is None:
+                raise CobolError(f"{verb} {s['name']}: record does not belong to "
+                                 "any FD")
+            if k == "rewrite":
+                # replace the record READ last positioned on (idx-1); in
+                # EXTEND/OUTPUT files with idx==0, replace the last line
+                # written so far. No-op only on a truly empty file.
+                act = ('        let __rec = __rec.trim_end().to_string();\n'
+                       '        if __f.idx > 0 {\n'
+                       '            let __i = __f.idx - 1;\n'
+                       '            if __i < __f.lines.len() { __f.lines[__i] = __rec; }\n'
+                       '        } else if let Some(__i) = __f.lines.len().checked_sub(1) {\n'
+                       '            __f.lines[__i] = __rec;\n'
+                       '        }\n')
+            else:
+                act = '        __f.lines.push(__rec.trim_end().to_string());\n'
+            lines.append(
+                'match __files.get_mut(%s) {\n'
+                '    Some(__f) if __f.mode != "input" => {\n'
+                '        let __rec = ctx.%s.clone();\n'
+                '        let __rec = __rec.chars().take(%d).collect::<String>();\n'
+                '%s'
+                '        pc = %d;\n'
+                '    }\n'
+                '    _ => { pc = %d; }\n'
+                '}' % (self.rust_str(fd["name"]), it["field"], it["len"],
+                       act, ft, ft))
+        return lines
+
+    # -- final render ----------------------------------------------------------
+    def render(self):
+        # context struct
+        fields = []
+        inits = []
+        for it in self.p.items:
+            if it["type"] == "group":
+                continue
+            t = "String" if it["type"] == "str" else it["type"]
+            n = it.get("occurs")
+            if n:
+                t = f"Vec<{t}>"
+            fields.append(f"    {it['field']}: {t},")
+            if it["value"] is not None:
+                vc, vt = self.expr(it["value"])
+                dflt = self.conv(vc, vt, it)
+            elif it["type"] == "i64":
+                dflt = "0"
+            elif it["type"] == "f64":
+                dflt = "0.0"
+            else:
+                dflt = f"pad_str(\"\", {it['len']})"
+            if n:
+                inits.append(f"            {it['field']}: vec![{dflt}; {n}],")
+            else:
+                inits.append(f"            {it['field']}: {dflt},")
+        struct = "#[derive(Clone)]\nstruct __Ctx {\n" + "\n".join(fields) + "\n}\n\n"
+        struct += "impl __Ctx {\n    fn new() -> Self {\n        Self {\n"
+        struct += "\n".join(inits)
+        struct += "\n        }\n    }\n}\n\n"
+
+        body = []
+        for sid, comment, lines in self.out:
+            body.append(f"            {sid} => {{")
+            body.append(f"                // {comment}")
+            for ln in lines:
+                body.append(f"                {ln}")
+            body.append(f"            }}")
+        match_block = "\n".join(body)
+
+        return PRELUDE + struct + """fn main() {
+    let mut ctx = __Ctx::new();
+    let mut pc: usize = 0;
+    let mut ret_stack: Vec<usize> = Vec::new();
+    let mut times: Vec<i64> = Vec::new();
+    let mut __files: std::collections::HashMap<String, __FileState> =
+        std::collections::HashMap::new();
+    'prog: loop {
+        match pc {
+%s
+            _ => break 'prog,
+        }
+    }
+}
+""" % match_block
+
+
+PRELUDE = """// Generated by cobol2rust -- DO NOT EDIT.
+#![allow(dead_code, unused_imports, unused_variables, unused_mut, unused_parens)]
+
+fn pad_str(s: &str, n: usize) -> String {
+    let mut out = String::from(s);
+    while out.chars().count() < n {
+        out.push(' ');
+    }
+    out.chars().take(n).collect()
+}
+
+fn fmt_f64(v: f64, dec: u32) -> String {
+    format!("{:.*}", dec as usize, v)
+}
+
+fn scmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let n = a.chars().count().max(b.chars().count());
+    pad_str(a, n).cmp(&pad_str(b, n))
+}
+
+// sequential file registry (line-based records)
+struct __FileState {
+    path: String,
+    mode: String,        // "input" | "output" | "extend" | "io"
+    lines: Vec<String>,
+    idx: usize,
+    dirty: bool,
+}
+
+fn __read_lines(path: &str) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .map(|s| s.lines().map(|l| l.to_string()).collect())
+        .unwrap_or_default()
+}
+
+// ACCEPT FROM DATE: days since epoch -> YYYYMMDD (Hinnant civil algorithm)
+fn __today() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let days = SystemTime::now().duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() / 86400).unwrap_or(0) as i64;
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y0 = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y0 + 1 } else { y0 };
+    format!("{:04}{:02}{:02}", y, m, d)
+}
+
+// PIC editing (M6): interpret an edit picture at runtime.
+//   9/0   digit slot (always shows a digit)
+//   Z     leading-zero suppression (blank while no significant digit yet)
+//   runs of 2+ $ or *   floating insertion: the symbol appears in the slot
+//                       just left of the first significant digit; '$' fills
+//                       earlier slots with blanks, '*' with asterisks
+//   lone $ or *         fixed insertion (always shown)
+//   ,     comma, shown only when a significant digit precedes it
+//   .     decimal point; digit slots after it are decimals
+//   B     blank      +/-   sign slots      S/V   ignored
+fn __edit_fmt(v: f64, pic: &str) -> String {
+    let neg = v < 0.0;
+    let av = v.abs();
+    let chars: Vec<char> = pic.chars().collect();
+    let n = chars.len();
+    let mut dec = 0usize;
+    let mut seen = false;
+    for &c in &chars {
+        if c == '.' || c == 'V' { seen = true; }
+        else if seen && matches!(c, '9' | '0' | 'Z') { dec += 1; }
+    }
+    let s = format!("{:.*}", dec, av);
+    let (ip, fp) = match s.split_once('.') {
+        Some((a, b)) => (a.to_string(), b.to_string()),
+        None => (s.clone(), String::new()),
+    };
+    let fpd: Vec<char> = fp.chars().collect();
+    let mut in_run = vec![false; n];
+    let mut i = 0usize;
+    while i < n {
+        if chars[i] == '$' || chars[i] == '*' {
+            let j = i;
+            while i < n && (chars[i] == '$' || chars[i] == '*') { i += 1; }
+            if i - j >= 2 { for k in j..i { in_run[k] = true; } }
+        } else { i += 1; }
+    }
+    let is_dslot = |k: usize| matches!(chars[k], '9' | '0' | 'Z') || in_run[k];
+    let mut total_is = 0usize;
+    for k in 0..n {
+        if chars[k] == '.' || chars[k] == 'V' { break; }
+        if is_dslot(k) { total_is += 1; }
+    }
+    let idg: Vec<char> = ip.chars().collect();
+    let mut ipdigs: Vec<char> = Vec::new();
+    let pad = total_is as isize - idg.len() as isize;
+    for _ in 0..pad.max(0) { ipdigs.push('0'); }
+    let start = idg.len().saturating_sub(total_is);
+    ipdigs.extend_from_slice(&idg[start..]);
+    let first_sig = ipdigs.iter().position(|c| *c != '0');
+    let mut out = String::new();
+    let mut past = false;
+    let mut islot = 0usize;
+    let mut fslot = 0usize;
+    let mut sig = false;
+    let mut sign_seen = false;
+    for k in 0..n {
+        let c = chars[k];
+        if c == '.' || c == 'V' {
+            if c == '.' { out.push('.'); }
+            past = true;
+        } else if is_dslot(k) && !past {
+            let d = *ipdigs.get(islot).unwrap_or(&'0');
+            islot += 1;
+            let sb = sig;
+            if d != '0' { sig = true; }
+            if c == 'Z' {
+                if d == '0' && !sb { out.push(' '); } else { out.push(d); }
+            } else if c == '$' {
+                match first_sig {
+                    None => out.push(' '),
+                    Some(fs) if k + 1 == fs => out.push('$'),
+                    Some(fs) if k < fs => out.push(' '),
+                    _ => out.push(d),
+                }
+            } else if c == '*' {
+                match first_sig {
+                    Some(fs) if k < fs => out.push('*'),
+                    None => out.push('*'),
+                    _ => out.push(d),
+                }
+            } else {
+                out.push(d);
+            }
+        } else if is_dslot(k) {
+            let d = *fpd.get(fslot).unwrap_or(&'0');
+            fslot += 1;
+            out.push(d);
+        } else {
+            match c {
+                ',' => { if sig { out.push(','); } else { out.push(' '); } }
+                'B' => out.push(' '),
+                '+' => { sign_seen = true; out.push(if neg { '-' } else { '+' }); }
+                '-' => { sign_seen = true; out.push(if neg { '-' } else { ' ' }); }
+                '$' | '*' => out.push(c),
+                _ => {}
+            }
+        }
+    }
+    if neg && !sign_seen { out.insert(0, '-'); }
+    out
+}
+
+"""
+
+
+# --------------------------------------------------------------------------
+# Driver
+# --------------------------------------------------------------------------
+
+_COPY_RE = re.compile(
+    r"^[ \t0-9]*COPY[ \t]+([A-Za-z][\w-]*)\.?[ \t]*$")
+
+
+def expand_copies(src, base_dir, depth=0):
+    """Textual COPY replacement (M6): a line that is only `COPY name.` is
+    replaced by the contents of name.cbl/.cob, searched in <dir>/copy/, then
+    <dir>/, then <dir>/copylib/. Recursive, depth-limited to 8."""
+    if depth > 8:
+        raise CobolError("COPY: nesting too deep (cycle?)")
+    out = []
+    for line in src.splitlines():
+        m = _COPY_RE.match(line.strip()) if line.strip() else None
+        if not m:
+            out.append(line)
+            continue
+        name = m.group(1)
+        for sub in ("copy", "", "copylib"):
+            d = os.path.join(base_dir, sub) if sub else base_dir
+            for ext in (".cbl", ".cob"):
+                path = os.path.join(d, name + ext)
+                if os.path.exists(path):
+                    with open(path, "r", encoding="utf-8",
+                              errors="replace") as f:
+                        out.extend(expand_copies(f.read(), d, depth + 1)
+                                   .splitlines())
+                    break
+            else:
+                continue
+            break
+        else:
+            raise CobolError(f"COPY: source member {name!r} not found "
+                             f"(looked for {name}.cbl/.cob)")
+    return "\n".join(out)
+
+
+def compile_file(src, program_name=None):
+    p = Parser(src).parse_program()
+    return CodeGen(p).compile(), p.program or program_name
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Compile a subset of COBOL to Rust.")
+    ap.add_argument("source", help="COBOL source file (.cbl/.cob)")
+    ap.add_argument("-o", "--output", help="output .rs file (default: <source>.rs)")
+    ap.add_argument("--emit-rs", action="store_true",
+                    help="emit the generated Rust and stop (default behaviour)")
+    ap.add_argument("--run", action="store_true",
+                    help="after emitting .rs, compile it with rustc and run it")
+    ap.add_argument("--rustc", default=os.environ.get("COBOL2RUST_RUSTC", "rustc"),
+                    help="rustc executable used by --run (env: COBOL2RUST_RUSTC)")
+    ap.add_argument("--version", action="version", version=f"cobol2rust {__version__}")
+    args = ap.parse_args(argv)
+
+    with open(args.source, "r", encoding="utf-8", errors="replace") as f:
+        src = f.read()
+    src = expand_copies(src, os.path.dirname(os.path.abspath(args.source)))
+    try:
+        rust, prog = compile_file(src, os.path.splitext(os.path.basename(args.source))[0])
+    except CobolError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+
+    out = args.output or (os.path.splitext(args.source)[0] + ".rs")
+    os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
+    with open(out, "w", encoding="utf-8") as f:
+        f.write(rust)
+    print(f"compiled {args.source} -> {out}  (program {prog})")
+    if args.run:
+        exe = os.path.splitext(out)[0] + (".exe" if os.name == "nt" else "")
+        rc = subprocess.run(args.rustc.split() + ["-O", out, "-o", exe])
+        if rc.returncode != 0:
+            print(f"error: rustc failed ({rc.returncode})", file=sys.stderr)
+            return rc.returncode
+        return subprocess.run([exe]).returncode
+    if not args.emit_rs:
+        print(f"next: rustc -O {out} -o {os.path.splitext(out)[0]}"
+              + (".exe" if os.name == "nt" else ""))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

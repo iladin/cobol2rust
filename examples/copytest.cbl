@@ -1,0 +1,11 @@
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. COPYTEST.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       COPY CUSTREC.
+       PROCEDURE DIVISION.
+           MOVE 7 TO CUST-ID
+           MOVE "widget" TO CUST-NAME
+           DISPLAY CUST-ID
+           DISPLAY CUST-NAME
+           STOP RUN.

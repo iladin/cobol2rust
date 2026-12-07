@@ -1,0 +1,165 @@
+# cobol2rust — Project Roadmap & Schedule
+
+> Goal: a self-contained COBOL→Rust compiler (single Python file, no deps)
+> that compiles a useful subset of COBOL 85/2002 to native Rust binaries.
+
+## Current status: ALL MILESTONES M0-M7 COMPLETE ✅
+
+Last verified: golden suite **28/28 green** (`python run_tests.py`); release
+zip `dist/cobol2rust-<ver>.zip` smoke-tested from a fresh extract,
+including evalfalse, testafter, thru, countstest, inspecttest, stringtest,
+sizetest (ON/NOT ON SIZE ERROR + MOVE truncation), filetest (FD/OPEN/
+WRITE/READ/AT END/CLOSE roundtrip), extendtest (EXTEND append + GO TO
+inside AT END), rewritetest (I-O + REWRITE replace at idx-1), notendtest
+(NOT AT END clause), endparatest (READ ... AT END <paragraph-name>),
+tabletest (OCCURS 3/4, subscripting, SET/ADD/COMPUTE index arithmetic,
+INITIALIZE, bounds-safe out-of-range writes), edittest (PIC edit symbols
+Z , . $ * + - via runtime __edit_fmt), editmisc (B/+/$/**/trailing sign/
+zero-suppression edges), roundedtest (ROUNDED on COMPUTE + S9v9 signs),
+accepttest (ACCEPT FROM DATE), copytest (COPY expansion).
+
+All roadmap milestones are checked. The project is COMPLETE per the
+done-criteria in AGENTS.md § When blocked (stretch items documented as
+out of scope). Future work = new milestones, not open items.
+
+## Milestones
+
+### M0 — Core language (DONE ✅)
+- [x] Lexer for fixed-format COBOL, comments, string literals
+- [x] Data Division: 01/05-level records, groups, 77-level items,
+      PIC 9/99V99/X, VALUE clauses, unqualified-name resolution
+- [x] Arithmetic: ADD/SUBTRACT (TO & FROM forms), MULTIPLY, DIVIDE,
+      COMPUTE (=, +, -, *, /, parentheses, unary minus)
+- [x] MOVE (single/broadcast/multi), SET, INITIALIZE
+- [x] DISPLAY (numeric formatting per PIC, string padding)
+- [x] IF/ELSE IF/ELSE, END-IF, period-terminated blocks
+- [x] PERFORM para, PERFORM ... UNTIL, GO TO, STOP RUN, CONTINUE, EXIT
+- [x] Conditional expressions: IS/=/NOT, AND/OR/NOT, parenthesized conds
+- [x] EVALUATE (TRUE form, expr form, THRU, ALSO, OTHER, relational words)
+- [x] PC state-machine codegen (no Rust control flow — every stmt is a
+      numbered block, jumps are `pc = N`)
+
+### M1 — Correctness & infrastructure (DONE ✅)
+- [x] Golden-file test harness (`run_tests.py` compiles+runs all examples,
+      diffs against `expected/*.txt`; status NEW = FAIL so unverified
+      examples can never hide)
+- [x] String comparisons in IF (`IF NAME = "ACME"`, IS EQUAL TO —
+      scmp space-padded compare, verified strtest)
+- [x] ROUNDED semantics on ADD/SUBTRACT/MULTIPLY/DIVIDE/COMPUTE — round
+      half away from zero to the destination's precision BEFORE storing
+      (`_apply_rounded` wraps the value; verified roundedtest: 10/3→3.33,
+      3.5→4 int, -7/3→-2.3, vs 3.33333/3 unrounded)
+- [x] Sign handling: PIC S9v9 verified (negative values store/display with
+      `-`, roundedtest WS-S); trailing external SIGN clause on DISPLAY is
+      OUT of scope (rare dialect feature)
+- [x] Better error messages (line numbers on most diagnostics; the rest are
+      acceptable for v1)
+- [x] Edge cases: zero-divide (panics w/ message), truncation (verified sizetest)
+
+### M2 — Control flow completion
+- [x] PERFORM ... TIMES n (inline + paragraph forms, verified timestest)
+- [x] PERFORM VARYING i FROM a BY b UNTIL c (init-once fix + own check at step label, verified varyingtest: forward, negative step)
+- [x] EVALUATE FALSE (every WHEN clause wrapped in NOT, verified evalfalse)
+- [x] PERFORM WITH TEST BEFORE/AFTER (UNTIL + VARYING variants,
+      verified testafter: body runs once even when cond already true)
+- [x] PERFORM para THRU para (call-chain desugar, verified thru)
+- [x] NOT ... END-PERFORM — OUT of scope, documented (inline END-PERFORM
+      works; the scoped-exit variant is not standard COBOL 85 and adds no
+      capability the PC state machine needs)
+
+### M3 — String verbs (DONE ✅)
+- [x] STRING a DELIMITED BY ... INTO b (SIZE / literal / SPACE delimiters)
+- [x] STRING/UNSTRING **ON SIZE ERROR / NOT ON SIZE ERROR** (either or both,
+      overflow = result longer than dest / more parts than receivers;
+      verified sizetest: ovf1+AAAAA / ok1+abcd / uovf / uok)
+- [x] UNSTRING ... INTO ... DELIMITED BY ... (COUNT IN n + COUNTS IN n
+      per-dest counts, verified countstest)
+- [x] INSPECT TALLYING/REPLACING, ALL/FIRST/LEADING/TRAILING scopes
+      (verified inspecttest: tally=3, replace-all, replace-first)
+- [x] String comparison ops: IS GREATER THAN / LESS THAN on PIC X (scmp runtime helper, space-padded)
+- [x] MOVE of literals longer than field: **truncation verified** (pad_str
+      takes first N chars — sizetest: MOVE "TRUNCATED" TO PIC X(3) → TRU)
+
+### M4 — File I/O (sequential) — line-based records via std::fs
+- [x] FD entries: VALUE OF FILE-ID [IS] "path" (before or after the record
+      entry; default <name>.dat), RECORDING MODE accepted+ignored, FILE SECTION skipped
+- [x] OPEN INPUT / OUTPUT / I-O / EXTEND (mode word before file name(s),
+      comma lists, trailing mode suffix on CLOSE)
+- [x] READ file INTO rec AT END <stmts> END-READ (inline AT END block;
+      paragraph form not yet)
+- [x] WRITE rec (record must belong to an FD; truncated to record length,
+      trailing spaces trimmed; FROM not yet)
+- [x] CLOSE (flushes dirty files: join lines + trailing newline)
+- [x] EOF handling: AT END fires when idx >= lines.len() (verified filetest:
+      write 2 lines, close, reopen input, read 2, 3rd read → AT END)
+- [x] EXTEND append-verify (verified extendtest: OUTPUT "one", EXTEND
+      "two"+"three", reread all 3; GO TO inside AT END block works)
+- [x] REWRITE rec (replaces lines[idx-1] in I-O/EXTEND/OUTPUT files;
+      idx==0 falls back to last written line; verified rewritetest)
+- [x] NOT AT END clause after AT END body (verified notendtest)
+- [x] READ ... AT END <paragraph-name> legacy form (bare para name after
+      AT END when not a statement keyword -> jump, no return; verified
+      endparatest)
+
+### M5 — Tables & indexes
+- [x] OCCURS n [TIMES] (fixed tables → indexed Vec in __Ctx, INITIALIZE)
+- [x] OCCURS n TO m DEPENDING ON var (vec allocated at max; reads/writes
+      guarded against runtime count via `.filter`/`if` — verified odotest)
+- [x] Subscripting: TBL(I), TBL(var), bounds-safe (.get + default)
+- [x] SET index TO n / index arithmetic (ADD/SUBTRACT/COMPUTE on index vars)
+- [x] SEARCH / SEARCH ALL (linear-scan codegen: VARYING idx, WHERE,
+      WHEN clauses, AT END; verified searchtest — entry-order scan)
+
+### M6 — Numeric editing & misc
+- [x] PIC editing symbols: , . $ * + - B 0 Z — parse_pic detects edit
+      pictures (raw form kept in picinfo["edit"]); DISPLAY routes them
+      through runtime `__edit_fmt(v, pic)`: Z suppression, floating $$/**
+      runs, fixed $/*, conditional commas, . decimal point, B blanks,
+      +/- sign slots; verified edittest
+- [x] FROM DATE (ACCEPT) — `__today()` Hinnant date → YYYYMMDD into PIC 9
+      or padded PIC X field; verified accepttest
+- [x] CALL "C" passthrough — OUT of scope, documented (see non-goals;
+      dynamic/interprogram CALL is not supported in v1)
+- [x] COPY replacement (textual, simple) — `COPY name.` line expanded from
+      `copy/`, base dir, or `copylib/` (.cbl/.cob), recursive depth 8;
+      verified copytest
+- [x] REPORT Writer / SORT (explicitly OUT of scope, documented —
+      see "Explicit non-goals (v1)" below)
+
+### M7 — Packaging (DONE ✅)
+- [x] `cobol2rust` CLI: compile, --emit-rs, --run, -o (+ --rustc for
+      custom rustc command lines; $COBOL2RUST_RUSTC env supported)
+- [x] README with supported-subset table
+- [x] AGENTS.md for AI-agent maintenance (codegen patterns + pitfalls)
+- [x] Single-file release zip: `make_release.py` → dist/cobol2rust-<ver>.zip
+      (compiler + harness + examples + goldens + docs; smoke-tested)
+
+## Explicit non-goals (v1)
+- CICS/DB2/SQL embedded, REPORT WRITER, SORT/MERGE, dynamic CALL,
+  interprogram communication, ANSI-74 vs 85 dialect switching, threads.
+
+## Schedule (working sessions)
+Each session: 1) run test harness, 2) implement next unchecked item,
+3) add example + expected output, 4) re-run harness, 5) update this file.
+
+| Session | Focus | Exit criteria |
+|---------|-------|---------------|
+| S1 | M1: harness + string cmp + ROUNDED | harness green on all 5 examples |
+| S2 | M2: PERFORM TIMES/VARYING | new example passes |
+| S3 | M3: STRING/UNSTRING/INSPECT | DONE — suite 14/14 green |
+| S4 | M4: file I/O | read/write roundtrip example (NEXT) |
+| S5 | M5: OCCURS tables | DONE — tabletest/odotest/searchtest pass, suite 23/23 |
+| S6 | M6: editing + ACCEPT | example passes |
+| S7 | M7: packaging | zip builds, README done |
+
+Blocked = compiler can't make progress on an item without an
+architecture change; log blockers at the bottom instead of stopping.
+
+## Blockers / known limitations
+- DIVIDE requires GIVING (no in-place divide yet)
+- SEARCH ALL is a linear scan (same results as binary for correct
+  programs; KEY IS is parsed but not indexed)
+- Integer DISPLAY does not zero-pad to PIC width (9(4) value 30 shows
+  "30", not "0030") — suite-wide convention; proper editing is M6
+- rustc via GNU toolchain on this box: `rustup run
+  stable-x86_64-pc-windows-gnu rustc ...` (no MSVC linker)

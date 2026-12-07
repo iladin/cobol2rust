@@ -1,0 +1,7 @@
+total: 50.00
+after subtract: 47.50
+divided: 11.88
+flag set and total positive
+not zero branch taken
+flag reinitialized: 0
+final total: 57.50
