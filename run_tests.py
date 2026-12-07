@@ -17,6 +17,17 @@ EX = os.path.join(ROOT, "examples")
 EXP = os.path.join(ROOT, "expected")
 BUILD = os.path.join(ROOT, "build")
 
+# rustup shims locate their home via RUSTUP_HOME, else %USERPROFILE%\.rustup.
+# Some shells (sandboxes, CI) override USERPROFILE/HOME to somewhere without
+# a toolchain; fall back to the real user profile so the suite still runs.
+if not os.environ.get("RUSTUP_HOME"):
+    _candidates = [os.path.expanduser("~/.rustup"),
+                   os.path.join(os.environ.get("USERPROFILE", ""), ".rustup")]
+    for _c in _candidates:
+        if os.path.isdir(os.path.join(_c, "toolchains")):
+            os.environ["RUSTUP_HOME"] = _c
+            break
+
 # GNU toolchain: this box has no MSVC link.exe
 RUSTC = os.path.join(ROOT, ".cargo", "bin", "rustc.exe")
 TOOLCHAIN = "stable-x86_64-pc-windows-gnu"
