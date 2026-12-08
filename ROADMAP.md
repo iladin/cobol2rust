@@ -3,9 +3,9 @@
 > Goal: a self-contained COBOL→Rust compiler (single Python file, no deps)
 > that compiles a useful subset of COBOL 85/2002 to native Rust binaries.
 
-## Current status: ALL MILESTONES M0-M7 COMPLETE ✅
+## Current status: MILESTONES M0-M8 COMPLETE ✅
 
-Last verified: golden suite **28/28 green** (`python run_tests.py`); release
+Last verified: golden suite **29/29 green** (`python run_tests.py`); release
 zip `dist/cobol2rust-<ver>.zip` smoke-tested from a fresh extract,
 including evalfalse, testafter, thru, countstest, inspecttest, stringtest,
 sizetest (ON/NOT ON SIZE ERROR + MOVE truncation), filetest (FD/OPEN/
@@ -21,6 +21,9 @@ accepttest (ACCEPT FROM DATE), copytest (COPY expansion).
 All roadmap milestones are checked. The project is COMPLETE per the
 done-criteria in AGENTS.md § When blocked (stretch items documented as
 out of scope). Future work = new milestones, not open items.
+
+CI: `.github/workflows/ci.yml` runs the golden suite on `ubuntu-latest`
+and `windows-latest` for every push/PR to `main`.
 
 ## Milestones
 
@@ -134,9 +137,23 @@ out of scope). Future work = new milestones, not open items.
 - [x] Single-file release zip: `make_release.py` → dist/cobol2rust-<ver>.zip
       (compiler + harness + examples + goldens + docs; smoke-tested)
 
+### M8 — In-memory SORT (DONE ✅)
+- [x] `SORT tbl [ASCENDING|DESCENDING]` — stable in-memory sort of a flat
+      OCCURS table (int/float/string elements), codegen'd to Rust
+      `sort_by` (`b.cmp(a)` for DESC, `partial_cmp` for f64). Verified
+      sorttest (DESC int, ASC string, ASC 9V9 float).
+- [x] Clear diagnostics for the unsupported forms: non-table target,
+      `SORT ... KEY` (needs group-item OCCURS / record tables), and
+      `SORT ... USING/GIVING` (file-to-file sort).
+- [x] `run_tests.py` made platform-agnostic (no `.exe` suffix off Windows,
+      `rustc` from PATH on CI) so the same harness runs in GitHub Actions.
+
 ## Explicit non-goals (v1)
-- CICS/DB2/SQL embedded, REPORT WRITER, SORT/MERGE, dynamic CALL,
+- CICS/DB2/SQL embedded, REPORT WRITER, dynamic CALL,
   interprogram communication, ANSI-74 vs 85 dialect switching, threads.
+- `MERGE`, and file-based `SORT ... USING/GIVING` — both need record
+  (group-item) tables / a sort file, which v1 does not model. In-memory
+  `SORT` of flat OCCURS tables IS supported (M8).
 
 ## Schedule (working sessions)
 Each session: 1) run test harness, 2) implement next unchecked item,

@@ -46,14 +46,15 @@ recursive, depth 8).
 | **Conditionals** | `IF/ELSE IF/ELSE`, `EVALUATE` (TRUE/FALSE, expr & value forms, `ALSO`, `THRU`, `OTHER`), relational & boolean operators (`IS GREATER THAN`, `AND/OR/NOT`) |
 | **Control flow** | `PERFORM para[ THRU]`, `PERFORM ... TIMES`, `PERFORM VARYING ... FROM ... BY ... UNTIL`, `WITH TEST BEFORE/AFTER`, `GO TO`, `STOP RUN`, `CONTINUE`, `EXIT` |
 | **String verbs** | `STRING ... DELIMITED BY ... INTO ... SIZE`, `UNSTRING ... DELIMITED BY ... INTO ... COUNT IN/COUNTS IN`, `INSPECT TALLYING/REPLACING ALL/FIRST/LEADING/TRAILING`, ON/NOT ON SIZE ERROR |
-| **Tables** | `OCCURS n`, `OCCURS n TO m DEPENDING ON var`, subscripting (bounds-safe), `SET index TO n`, index arithmetic, `SEARCH`/`SEARCH ALL` (linear scan), `AT END` |
+| **Tables** | `OCCURS n`, `OCCURS n TO m DEPENDING ON var`, subscripting (bounds-safe), `SET index TO n`, index arithmetic, `SEARCH`/`SEARCH ALL` (linear scan), `AT END`, `SORT tbl [ASCENDING\|DESCENDING]` (stable in-memory sort of a flat table; int/float/string elements) |
 | **File I/O** | `FD` + `VALUE OF FILE-ID`, line-based sequential files via `std::fs`: `OPEN INPUT/OUTPUT/I-O/EXTEND`, `READ ... INTO ... AT END/NOT AT END` (inline or paragraph), `WRITE`, `REWRITE`, `CLOSE` |
 | **Misc** | `DISPLAY` (numeric formatting per PIC, string padding), **PIC edit symbols** `, . $ * + - B 0 Z` (Z suppression, floating `$$`/`**`, conditional commas, sign slots), `ACCEPT ... FROM DATE` (YYYYMMDD), `COPY` (textual), `INITIALIZE`, `ZERO/SPACE/HIGH-VALUES/LOW-VALUES` literals |
 | **Codegen style** | Every statement is a numbered step in a PC state machine — no Rust control flow, so COBOL `GO TO`/`PERFORM THRU` semantics are exact |
 
 ### Explicit non-goals (v1)
 
-- CICS/DB2/SQL embedded, REPORT WRITER, SORT/MERGE
+- CICS/DB2/SQL embedded, REPORT WRITER, `MERGE` and file-based
+  `SORT ... USING/GIVING` (in-memory `SORT` of flat tables is supported)
 - dynamic `CALL`, interprogram communication, `CALL "C"` passthrough
 - ANSI-74 vs ANSI-85 dialect switching, threads, free-format source
 - stored edit pictures on `MOVE` (editing is DISPLAY-time only)

@@ -28,13 +28,15 @@ if not os.environ.get("RUSTUP_HOME"):
             os.environ["RUSTUP_HOME"] = _c
             break
 
-# GNU toolchain: this box has no MSVC link.exe
+# GNU toolchain: this box has no MSVC link.exe. On non-Windows (CI) there
+# are no local shims -- fall back to rustc on PATH.
+IS_WIN = os.name == "nt"
 RUSTC = os.path.join(ROOT, ".cargo", "bin", "rustc.exe")
 TOOLCHAIN = "stable-x86_64-pc-windows-gnu"
 
 
 def rustc():
-    if os.path.exists(RUSTC):
+    if IS_WIN and os.path.exists(RUSTC):
         return [os.path.join(ROOT, ".cargo", "bin", "rustup.exe"),
                 "run", TOOLCHAIN, RUSTC]
     return ["rustc"]
@@ -43,7 +45,7 @@ def rustc():
 def run_one(name, regen=False):
     cbl = os.path.join(EX, name + ".cbl")
     rs = os.path.join(BUILD, name + ".rs")
-    exe = os.path.join(BUILD, name + ".exe")
+    exe = os.path.join(BUILD, name + (".exe" if IS_WIN else ""))
     exp = os.path.join(EXP, name + ".txt")
 
     r = subprocess.run([sys.executable, os.path.join(ROOT, "cobol2rust.py"),
@@ -54,7 +56,8 @@ def run_one(name, regen=False):
                        capture_output=True, text=True)
     if r.returncode != 0:
         return "FAIL", f"rustc: {r.stderr.strip()[:500]}"
-    r = subprocess.run([exe], capture_output=True, text=True, timeout=10)
+    r = subprocess.run(["./" + exe] if not IS_WIN else [exe],
+                       capture_output=True, text=True, timeout=10)
     out = r.stdout
     if regen:
         os.makedirs(EXP, exist_ok=True)
@@ -73,6 +76,7 @@ def run_one(name, regen=False):
 
 
 def main():
+    os.makedirs(BUILD, exist_ok=True)
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     regen = "--regen" in sys.argv
     names = args or sorted(f[:-4] for f in os.listdir(EX)

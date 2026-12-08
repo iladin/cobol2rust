@@ -8,15 +8,16 @@ compiler. Read this file first, then ROADMAP.md for status.
 `cobol2rust.py` (single file, stdlib only) compiles a subset of COBOL to
 Rust source, then shells out to `rustc` for a native binary. It targets
 batch-style procedural COBOL: WORKING-STORAGE data, arithmetic, string
-verbs (incl. ON SIZE ERROR), control flow, tables (OCCURS/SEARCH),
+verbs (incl. ON SIZE ERROR), control flow, tables (OCCURS/SEARCH/SORT),
 sequential file I/O (line-based FD records via `__files` HashMap in the
 generated main), PIC edit symbols at DISPLAY time, ACCEPT FROM DATE,
-and COPY expansion. All roadmap milestones M0–M7 are complete; see
+and COPY expansion. All roadmap milestones M0–M8 are complete; see
 ROADMAP.md. `make_release.py` builds the standalone zip in `dist/`.
+CI: `.github/workflows/ci.yml` runs `run_tests.py` on ubuntu + windows.
 
 ## Ground rules
 
-1. **Never break the golden suite** (28 examples). Before any change run:
+1. **Never break the golden suite** (29 examples). Before any change run:
    ```bash
    python run_tests.py
    ```
@@ -77,6 +78,10 @@ ROADMAP.md. `make_release.py` builds the standalone zip in `dist/`.
    COBOL correctness (trailing spaces! padded fields!), then save it.
 3. `python run_tests.py` → all green.
 4. Update ROADMAP.md: check the box, bump "Last verified".
+5. Push — CI (`.github/workflows/ci.yml`) re-runs the whole suite on
+   ubuntu-latest + windows-latest; keep `run_tests.py` platform-agnostic
+   (no hardcoded `.exe`, no `\r\n` literals, goldens are LF via
+   `.gitattributes`).
 
 ## Common failure modes (seen before, don't repeat)
 
@@ -102,6 +107,11 @@ ROADMAP.md. `make_release.py` builds the standalone zip in `dist/`.
 - `ctx` String fields are NOT Copy: never move them (`ctx.x = ctx.x` is a
   borrow error) — clone with `.to_string()` before transforming.
 - `pad_str` takes `&str`: call `pad_str("", len)`, never `pad_str(String::new(), len)`.
+- SORT codegen uses `sort_by` (STABLE) — never `sort_unstable_by`, so equal
+  elements keep input order. String elements are space-padded to their PIC
+  width, so plain `a.cmp(b)` is already COBOL-correct; f64 needs
+  `partial_cmp(...).unwrap()`. DESC = swap the operands, don't reverse the
+  vec (reversing breaks stability).
 - Codegen helpers must live on the CodeGen class only — a duplicate
   `_inspect_str` on Parser was dead code that masked a real lookup.
 - After adding an example, `run_tests.py` reports NEW = FAIL until you

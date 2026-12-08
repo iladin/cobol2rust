@@ -21,13 +21,18 @@ Supported subset
                   SET..TO, INITIALIZE, CONTINUE, NEXT SENTENCE,
                   STRING/UNSTRING (WITH/NOT ON SIZE ERROR), INSPECT,
                   OCCURS tables (fixed + DEPENDING ON), SEARCH / SEARCH ALL,
-                  sequential file I/O (OPEN/READ/WRITE/REWRITE/CLOSE,
-                  AT END / NOT AT END).
+                  SORT tbl [ASCENDING|DESCENDING] (stable in-memory sort of a
+                  flat table), sequential file I/O (OPEN/READ/WRITE/REWRITE/
+                  CLOSE, AT END / NOT AT END).
+  PIC editing   : DISPLAY with edit symbols , . $ * + - B 0/Z (zero
+                  suppression, floating $$/**, conditional commas, signs).
+  Misc          : ACCEPT ... FROM DATE, COPY (textual include), INITIALIZE.
   Lexing        : fixed-format sequence numbers (cols 1-6) stripped,
                   `*` / `--` comments (full line and inline), free format OK.
 
-Not supported (v1): sections, dynamic CALL, REPORT WRITER, SORT/MERGE,
-numeric editing (PIC symbols , . $ * + - B Z), ACCEPT/FROM DATE.
+Not supported (v1): sections, dynamic CALL, REPORT WRITER, MERGE and
+file-based SORT ... USING/GIVING (needs record/group-item tables),
+interprogram communication, threads, ANSI-74/85 dialect switching.
 """
 import argparse
 import os
@@ -1272,6 +1277,37 @@ class Parser:
                 "where": where, "at_end": at_end, "whens": whens,
                 "body": body, "closed": False}
 
+    # SORT -- stable in-memory sort of a flat OCCURS table (M8).
+    # Subset: SORT tbl [ASCENDING|DESCENDING]. Record-based SORT ... KEY,
+    # USING/GIVING (file sort) and MERGE stay out of scope (no group-item
+    # OCCURS in v1); they are rejected with a clear diagnostic.
+    def st_sort(self):
+        self.next()
+        t = self.next()
+        if t[0] != "word":
+            raise CobolError(f"line {t[2]}: SORT expects a table name")
+        name = t[1].upper()
+        line = t[2]
+        self.eat_word("ON")
+        direction = None
+        if self.at_word("ASCENDING"):
+            self.next()
+            direction = "asc"
+        elif self.at_word("DESCENDING"):
+            self.next()
+            direction = "desc"
+        if self.at_word("KEY"):
+            raise CobolError(
+                f"line {line}: SORT ... KEY needs a record table; group-item "
+                "OCCURS is not supported yet, so only whole-element sorts "
+                "of flat tables work")
+        if self.at_word("USING") or self.at_word("GIVING"):
+            raise CobolError(
+                f"line {line}: SORT ... USING/GIVING (file-to-file sort) is "
+                "not supported; SORT here sorts an in-memory OCCURS table")
+        return {"k": "sort", "tbl": {"k": "var", "name": name, "line": line},
+                "dir": direction or "asc", "closed": False}
+
     def _parse_search_body(self):
         """Statements of a SEARCH clause body: stop at a WHEN / AT END /
         END-SEARCH header, a period, or EOF."""
@@ -1954,6 +1990,29 @@ class CodeGen:
                 ec, et = self._apply_rounded(ec, et, dit)
             lines = self.store(s["dest"], ec, et, dit) + [f"pc = {ft};"]
             self.L(i, "COMPUTE", lines)
+
+        elif k == "sort":
+            it = self.item(s["tbl"])
+            if not it.get("occurs"):
+                raise CobolError(
+                    f"SORT: {s['tbl']['name']} has no OCCURS clause")
+            if it.get("odo"):
+                raise CobolError(
+                    f"SORT: {s['tbl']['name']} is OCCURS DEPENDING ON; "
+                    "variable-length tables cannot be sorted (v1)")
+            if it["type"] not in ("i64", "f64", "str"):
+                raise CobolError(f"SORT: unsupported element type "
+                                 f"{it['type']!r}")
+            if it["type"] == "f64":
+                cmp = ("b.partial_cmp(a).unwrap()" if s["dir"] == "desc"
+                       else "a.partial_cmp(b).unwrap()")
+            else:
+                cmp = "b.cmp(a)" if s["dir"] == "desc" else "a.cmp(b)"
+            # sort_by is stable -- equal elements keep their relative order
+            lines = [f"ctx.{it['field']}.sort_by(|a, b| {cmp});",
+                     f"pc = {ft};"]
+            self.L(i, "SORT " + s["tbl"]["name"]
+                   + (" DESC" if s["dir"] == "desc" else ""), lines)
 
         elif k == "search":
             tblit = self.item(s["tbl"])
