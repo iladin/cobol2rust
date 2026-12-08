@@ -1,7 +1,7 @@
 tick
 tick
 tick
-inline done: 3
+inline done: 003
 beep
 beep
-para done: 23
+para done: 023

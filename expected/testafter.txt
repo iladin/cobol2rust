@@ -1,7 +1,7 @@
 loop body
 loop body
 loop body
-test-before i=3
-test-after i=1
+test-before i=003
+test-after i=001
 vary body
 vary body

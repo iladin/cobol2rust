@@ -1833,7 +1833,14 @@ class CodeGen:
         return val, t
 
     def conv(self, code, st, dest):
-        """Convert a value of type st to the type of data item `dest`."""
+        """Convert a value of type st to the type of data item `dest`.
+
+        Fixed-width numeric fields truncate on store, matching GnuCOBOL:
+        the value keeps only its low-order PIC digits (unsigned fields
+        drop the sign), and floats truncate at the implied decimal point
+        (MOVE 12345 TO PIC 9(3) stores 345; MOVE -30 TO PIC 9(4) stores
+        30; 297.5/3 into PIC 9(3)V99 stores 99.16).
+        """
         dt = dest["type"]
         if dt == "str":
             if st == "str":
@@ -1842,18 +1849,44 @@ class CodeGen:
             if st == "i64":
                 return f"({code}.to_string())"
             return f"fmt_f64({code}, {dest['dec']})"
+        pic = dest.get("picinfo") or {}
+        # Edit PICs are formatted at DISPLAY time (__edit_fmt); their indig
+        # does not describe storage capacity, so never truncate them here.
+        kind = None if pic.get("edit") else pic.get("kind")
         if dt == "i64":
             if st == "i64":
-                return code
-            if st == "f64":
-                return f"({code} as i64)"
-            return f"({code}.trim().parse::<i64>().unwrap_or(0))"
+                out = code
+            elif st == "f64":
+                out = f"({code} as i64)"
+            else:
+                out = f"({code}.trim().parse::<i64>().unwrap_or(0))"
+            if kind == "int":
+                m = 10 ** pic.get("indig", 0)
+                if m > 1:
+                    # Rust % keeps the sign for negative operands, which is
+                    # exactly the low-order-digit semantics signed PICs need
+                    if pic.get("signed"):
+                        return f"(({out}) % {m})"
+                    return f"(({out}).saturating_abs() % {m})"
+            return out
         # f64
         if st == "i64":
-            return f"({code} as f64)"
-        if st == "f64":
-            return code
-        return f"({code}.trim().parse::<f64>().unwrap_or(0.0))"
+            out = f"({code} as f64)"
+        elif st == "f64":
+            out = code
+        else:
+            out = f"({code}.trim().parse::<f64>().unwrap_or(0.0))"
+        if kind == "float":
+            dec = pic.get("dec", 0)
+            if dec > 0:
+                scale = 10 ** dec
+                total = 10 ** (pic.get("indig", 0) + dec)
+                if pic.get("signed"):
+                    return (f"(((({out}) * {scale}.0).trunc() as i64)"
+                            f" % {total}) as f64 / {scale}.0")
+                return (f"(((({out}) * {scale}.0).trunc().abs()"
+                        f" as i64) % {total}) as f64 / {scale}.0")
+        return out
 
     def unify(self, ca, ta, cb, tb):
         """Combine two numeric exprs to a common type. Returns (ca, cb, type)."""
@@ -2141,7 +2174,7 @@ class CodeGen:
                     "let mut __found = usize::MAX;"]
             test = []
             if vit is not None:
-                test.append(f"ctx.{vit['field']} = __i + 1;")
+                test.append(f"ctx.{vit['field']} = {self.conv('__i + 1', 'i64', vit)};")
             branches = []
             for (c, _b), wid in zip(s["whens"], s["when_ids"]):
                 branches.append(f"if ({self.cond(c)}) "
@@ -2171,7 +2204,8 @@ class CodeGen:
                 raise CobolError("ACCEPT ... FROM supports only DATE (v1)")
             dit = self.item(s["dest"])
             if dit["type"] == "i64":
-                lines = [f"ctx.{dit['field']} = __today().parse().unwrap_or(0);"]
+                lines = [f"ctx.{dit['field']} = "
+                         f"{self.conv('__today().parse::<i64>().unwrap_or(0)', 'i64', dit)};"]
             elif dit["type"] == "str":
                 lines = [f"ctx.{dit['field']} = pad_str(&__today(), "
                          f"{dit['len']});"]
@@ -2185,9 +2219,11 @@ class CodeGen:
             fmt, args = [], []
             for it in s["items"]:
                 code, t = self.expr(it)
+                pic = {}
                 ed = None
                 if it["k"] in ("var", "sub"):
-                    ed = (self.item(it).get("picinfo") or {}).get("edit")
+                    pic = self.item(it).get("picinfo") or {}
+                    ed = pic.get("edit")
                 if t == "str":
                     fmt.append("{}")
                     args.append(code + (".trim_end()" if it["k"] in ("var", "sub") else ""))
@@ -2195,13 +2231,25 @@ class CodeGen:
                     fmt.append("{}")
                     num = f"({code}) as f64" if t == "i64" else code
                     args.append(f'__edit_fmt({num}, "{ed}")')
+                elif t == "i64" and pic.get("kind") == "int":
+                    # GnuCOBOL convention: zero-pad to the PIC width; signed
+                    # fields always show + / - (even for zero: "+0000")
+                    w = pic.get("indig", 0)
+                    fmt.append("{:+0%d}" % (w + 1) if pic.get("signed")
+                               else "{:0%d}" % w)
+                    args.append(code)
                 elif t == "i64":
                     fmt.append("{}")
                     args.append(code)
                 else:
                     dec = (self.item(it)["dec"] if it["k"] in ("var", "sub")
                            else it.get("dec", 0))
-                    fmt.append("{:.%d}" % dec)
+                    if pic.get("kind") == "float" and dec > 0:
+                        # integer part zero-padded to PIC width, fixed decimals
+                        w = pic.get("indig", 0) + dec + 1 + (1 if pic.get("signed") else 0)
+                        fmt.append("{:%s0%d.%d}" % ("+" if pic.get("signed") else "", w, dec))
+                    else:
+                        fmt.append("{:.%d}" % dec)
                     args.append(code)
             lines = ['println!("%s", %s);' % ("".join(fmt), ", ".join(args)),
                      f"pc = {ft};"]
@@ -2348,7 +2396,7 @@ class CodeGen:
                     lines.append(
                         f"if let Some(__p) = __parts.get({idx}) {{ "
                         f"ctx.{dit['field']} = "
-                        f"__p.trim().parse::<{rt}>().unwrap_or_default(); }}")
+                        f"{self.conv('__p.trim().parse::<%s>().unwrap_or_default()' % rt, rt, dit)}; }}")
             if s["count"] is not None:
                 cit = self.item(s["count"])
                 cnt_code = "std::cmp::min(__parts.len(), %d) as i64" % len(ditems)
