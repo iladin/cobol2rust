@@ -5,8 +5,8 @@
 10
 apple
 banan
-fig
-pear
+fig  
+pear 
 1.9
 2.1
 3.5

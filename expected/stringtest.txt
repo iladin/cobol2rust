@@ -1,4 +1,4 @@
-Hello, world
-COBOL!
-one|two|three|003
+Hello, world                  
+COBOL!                        
+one       |two       |three                         |003
 00070042

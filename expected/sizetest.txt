@@ -2,8 +2,8 @@ trc=TRU
 ovf1
 AAAAA
 ok1
-abcd
+abcd 
 uovf
-ab
+a  b  
 uok
-qr
+q  r  

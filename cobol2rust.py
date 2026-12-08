@@ -150,6 +150,13 @@ def lex(src):
 
 EDIT_INSERT = "$,*+-B"  # pure insertion / floating / sign / blank pic chars
 
+_PAREN_RE = re.compile(r"([9Z$*0])\((\d+)\)")
+
+
+def expand_pic_parens(pic):
+    """Replace 9(6)/Z(3)/$(*2)-style repetition with literal characters."""
+    return _PAREN_RE.sub(lambda m: m.group(1) * int(m.group(2)), pic)
+
 
 def parse_pic(pic):
     """Return dict(kind, indig, dec, signed, len[, edit]).
@@ -165,14 +172,22 @@ def parse_pic(pic):
     p = raw[1:] if signed else raw
     has_edit = any(c in p for c in EDIT_INSERT) or "." in p or "Z" in p
     if has_edit:
+        # GnuCOBOL store semantics: MOVE truncates edit fields too (verified:
+        # MOVE 12345.67 TO PIC ZZZZ.99 stores 2345.67), so the underlying
+        # picture must describe real capacity.  Digit slots are 9/0/Z/$/*;
+        # ',' '.' B '+' '-' (and a leading S) are not slots -- GnuCOBOL
+        # truncates 9BB.99 to a single integer digit -- and a sign symbol in
+        # an edit PIC makes the field signed.  $/* behave as digit slots for
+        # capacity, so they map to '9' here; __edit_fmt gets the raw picture.
+        signed = signed or "-" in p or "+" in p
         under = []
         for c in p:
-            if c in EDIT_INSERT:
+            if c in ",B+-":
                 continue
-            if c == ".":
-                under.append("V")
-            elif c == "0":
+            if c in "$*" or c == "0":
                 under.append("9")
+            elif c == ".":
+                under.append("V")
             else:
                 under.append(c)
         under = "".join(under)
@@ -210,9 +225,6 @@ def _parse_pic_under(p, signed, pic):
     else:
         int_part, dec_part = expand(p), ""
 
-    # trim trailing suppression/zero placeholders
-    int_part = re.sub(r"[Z0]+$", lambda m: "9" * 0, int_part) if int_part.endswith("Z") else int_part
-    int_part = int_part.rstrip("Z")
     if not int_part:
         int_part = "9"
 
@@ -1536,8 +1548,9 @@ class Parser:
             self.next()
             self.eat_word("LAST")
             return "last"
+        if self.eat_word("FIRST"):
+            return "first"
         self.eat_word("ALL")
-        self.eat_word("FIRST")
         return "all"
 
     def st_inspect(self):
@@ -1850,9 +1863,10 @@ class CodeGen:
                 return f"({code}.to_string())"
             return f"fmt_f64({code}, {dest['dec']})"
         pic = dest.get("picinfo") or {}
-        # Edit PICs are formatted at DISPLAY time (__edit_fmt); their indig
-        # does not describe storage capacity, so never truncate them here.
-        kind = None if pic.get("edit") else pic.get("kind")
+        # GnuCOBOL truncates edit PICs at store time too (MOVE 12345.67 TO
+        # PIC ZZZZ.99 stores 2345.67), and parse_pic now derives indig/dec
+        # for edit pictures from their digit slots.
+        kind = pic.get("kind")
         if dt == "i64":
             if st == "i64":
                 out = code
@@ -1881,11 +1895,15 @@ class CodeGen:
             if dec > 0:
                 scale = 10 ** dec
                 total = 10 ** (pic.get("indig", 0) + dec)
+                # __trunc_f64 cuts at the implied decimal point without the
+                # f64 representation error that breaks naive (.trunc()).
+                # The scaled integer is then rounded (it is integral by
+                # construction) and reduced to the low-order PIC digits.
+                scaled = (f"(__trunc_f64({out}, {dec})"
+                          f" * {scale}.0).round() as i64")
                 if pic.get("signed"):
-                    return (f"(((({out}) * {scale}.0).trunc() as i64)"
-                            f" % {total}) as f64 / {scale}.0")
-                return (f"(((({out}) * {scale}.0).trunc().abs()"
-                        f" as i64) % {total}) as f64 / {scale}.0")
+                    return f"(({scaled} % {total}) as f64 / {scale}.0)"
+                return f"((({scaled}).abs() % {total}) as f64 / {scale}.0)"
         return out
 
     def unify(self, ca, ta, cb, tb):
@@ -2226,11 +2244,13 @@ class CodeGen:
                     ed = pic.get("edit")
                 if t == "str":
                     fmt.append("{}")
-                    args.append(code + (".trim_end()" if it["k"] in ("var", "sub") else ""))
+                    # GnuCOBOL displays X fields at full width (trailing
+                    # padding included) -- do not trim here.
+                    args.append(code)
                 elif ed is not None:
                     fmt.append("{}")
                     num = f"({code}) as f64" if t == "i64" else code
-                    args.append(f'__edit_fmt({num}, "{ed}")')
+                    args.append(f'__edit_fmt({num}, "{expand_pic_parens(ed)}")')
                 elif t == "i64" and pic.get("kind") == "int":
                     # GnuCOBOL convention: zero-pad to the PIC width; signed
                     # fields always show + / - (even for zero: "+0000")
@@ -2500,6 +2520,14 @@ class CodeGen:
                     else:
                         cnt = "i64::from(ctx.%s.ends_with(&(%s)))" % (
                             tit["field"], p)
+                    # If the TALLYING counter is a float field, promote the
+                    # i64 count to f64 so the addition never mixes types
+                    # (E0277: cannot add i64 to f64).
+                    if cit["type"] == "f64":
+                        cnt = f"({cnt} as f64)"
+                    # GnuCOBOL/standard: TALLYING increments the counter,
+                    # it does not reset it.
+                    cnt = f"((ctx.{cit['field']}) + ({cnt}))"
                     lines.append("ctx.%s = %s;" % (cit["field"],
                                                    self.conv(cnt, "i64", cit)))
             lines.append(f"pc = {ft};")
@@ -2725,6 +2753,31 @@ fn fmt_f64(v: f64, dec: u32) -> String {
     format!("{:.*}", dec as usize, v)
 }
 
+// Truncate an f64 to `dec` decimal places the way GnuCOBOL does (it keeps
+// only the low-order PIC digits, e.g. 99.999 -> 99.99).  A naive
+// (x * 10^dec).trunc() misfires on values whose binary representation is a
+// hair short of the decimal one (MOVE -9.87 -> -986.9999.. -> -986).  We
+// render with extra digits -- which rounds away that representation noise --
+// then cut the string at `dec` places, so genuine truncation is preserved.
+fn __trunc_f64(x: f64, dec: u32) -> f64 {
+    let s = format!("{:.*}", (dec + 9) as usize, x);
+    let (s, neg) = if let Some(r) = s.strip_prefix('-') {
+        (r.to_string(), true)
+    } else {
+        (s, false)
+    };
+    let (ip, fp) = match s.split_once('.') {
+        Some((a, b)) => (a.to_string(), b.to_string()),
+        None => (s.to_string(), String::new()),
+    };
+    let mut fp = fp;
+    while fp.chars().count() < dec as usize { fp.push('0'); }
+    let cut: String = fp.chars().take(dec as usize).collect();
+    let mag = if dec == 0 { ip } else { format!("{}.{}", ip, cut) };
+    let v: f64 = mag.parse().unwrap_or(0.0);
+    if neg { -v } else { v }
+}
+
 fn scmp(a: &str, b: &str) -> std::cmp::Ordering {
     let n = a.chars().count().max(b.chars().count());
     pad_str(a, n).cmp(&pad_str(b, n))
@@ -2745,7 +2798,9 @@ fn __read_lines(path: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-// ACCEPT FROM DATE: days since epoch -> YYYYMMDD (Hinnant civil algorithm)
+// ACCEPT FROM DATE: days since epoch -> YYMMDD (Hinnant civil algorithm).
+// GnuCOBOL stores the 2-digit-year short form; a PIC 9(8) field displays
+// it zero-padded (00261208), PIC 9(6) as 261208.
 fn __today() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let days = SystemTime::now().duration_since(UNIX_EPOCH)
@@ -2760,104 +2815,141 @@ fn __today() -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y0 + 1 } else { y0 };
-    format!("{:04}{:02}{:02}", y, m, d)
+    format!("{:02}{:02}{:02}", y % 100, m, d)
 }
 
-// PIC editing (M6): interpret an edit picture at runtime.
-//   9/0   digit slot (always shows a digit)
-//   Z     leading-zero suppression (blank while no significant digit yet)
-//   runs of 2+ $ or *   floating insertion: the symbol appears in the slot
-//                       just left of the first significant digit; '$' fills
-//                       earlier slots with blanks, '*' with asterisks
-//   lone $ or *         fixed insertion (always shown)
-//   ,     comma, shown only when a significant digit precedes it
+// PIC editing (M6): interpret an edit picture at runtime.  All rules
+// verified against GnuCOBOL 3.1.2:
+//   9/0   digit slot (always shows a digit, zero-padded to the slot count)
+//   Z     a zero left of the first significant digit -> blank; a zero
+//         value suppresses every Z slot (PIC 9 units slots still show 0)
+//   *     a zero left of the first significant digit -> '*'; a zero value
+//         turns every * slot into '*' (ZZZ.99 + 0 -> "   .00", ****.99 + 0
+//         -> "****.00")
+//   $     floating insertion: the symbol sits in the slot just left of the
+//         first significant digit; slots further left become blanks and
+//         slots further right keep their digit.  When the first significant
+//         digit is already in the leftmost slot there is no room, so the
+//         leftmost digit is dropped to make space ($$$9.99 + 1234.56 ->
+//         "$234.56").  A zero value puts '$' left of the units slot.
+//   ,     comma; suppressed (blank) when it falls left of the first
+//         significant digit
 //   .     decimal point; digit slots after it are decimals
-//   B     blank      +/-   sign slots      S/V   ignored
+//   B     always blank -- and NOT a digit slot: GnuCOBOL truncates
+//         9BB.99 to a single integer digit at store time
+//   +/-   sign slots: '+' shows for every value (+12.34 -> "+12.34"),
+//         '-' shows the sign only when negative (positive -> blank)
 fn __edit_fmt(v: f64, pic: &str) -> String {
     let neg = v < 0.0;
     let av = v.abs();
     let chars: Vec<char> = pic.chars().collect();
     let n = chars.len();
+    let is_slot = |c: char| matches!(c, '9' | '0' | 'Z' | '$' | '*');
+    let mut indig = 0usize;
     let mut dec = 0usize;
     let mut seen = false;
     for &c in &chars {
         if c == '.' || c == 'V' { seen = true; }
-        else if seen && matches!(c, '9' | '0' | 'Z') { dec += 1; }
+        else if seen { if is_slot(c) { dec += 1; } }
+        else if is_slot(c) { indig += 1; }
     }
     let s = format!("{:.*}", dec, av);
-    let (ip, fp) = match s.split_once('.') {
-        Some((a, b)) => (a.to_string(), b.to_string()),
-        None => (s.clone(), String::new()),
+    let (ip_s, fp_s) = match s.split_once('.') {
+        Some((a, b)) => (a, b),
+        None => (s.as_str(), ""),
     };
-    let fpd: Vec<char> = fp.chars().collect();
-    let mut in_run = vec![false; n];
-    let mut i = 0usize;
-    while i < n {
-        if chars[i] == '$' || chars[i] == '*' {
-            let j = i;
-            while i < n && (chars[i] == '$' || chars[i] == '*') { i += 1; }
-            if i - j >= 2 { for k in j..i { in_run[k] = true; } }
-        } else { i += 1; }
+    // Defensive left-truncation: keep only the last `indig` integer digits
+    // (store-time truncation normally already did this).
+    let mut ipd: Vec<char> = ip_s.chars().collect();
+    while ipd.len() < indig { ipd.insert(0, '0'); }
+    let ipd: Vec<char> = ipd[ipd.len().saturating_sub(indig)..].to_vec();
+    let fpd: Vec<char> = fp_s.chars().collect();
+    let fs = ipd.iter().position(|c| *c != '0');
+    let has_dollar = chars.iter().any(|c| *c == '$');
+    // '$' anchor, computed in CHARACTER space: the character immediately
+    // left of the first significant digit's slot.  When a comma sits there
+    // the '$' takes the comma's place ($,$$9.99 + 123.45 -> " $123.45");
+    // when the significant digit is already in the leftmost slot there is
+    // no room, so '$' takes char 0 and the leftmost digit is dropped.  A
+    // zero value anchors on the units area: the last integer slot when that
+    // slot is itself '$' ($$$.99 -> "  $.00"), otherwise the slot left of
+    // the units digit ($$$9.99 -> "  $0.00").
+    let mut slot_char: Vec<usize> = Vec::new();
+    let mut last_ch = ' ';
+    for (k, &c) in chars.iter().enumerate() {
+        if c == '.' || c == 'V' { break; }
+        if is_slot(c) { slot_char.push(k); last_ch = c; }
     }
-    let is_dslot = |k: usize| matches!(chars[k], '9' | '0' | 'Z') || in_run[k];
-    let mut total_is = 0usize;
-    for k in 0..n {
-        if chars[k] == '.' || chars[k] == 'V' { break; }
-        if is_dslot(k) { total_is += 1; }
-    }
-    let idg: Vec<char> = ip.chars().collect();
-    let mut ipdigs: Vec<char> = Vec::new();
-    let pad = total_is as isize - idg.len() as isize;
-    for _ in 0..pad.max(0) { ipdigs.push('0'); }
-    let start = idg.len().saturating_sub(total_is);
-    ipdigs.extend_from_slice(&idg[start..]);
-    let first_sig = ipdigs.iter().position(|c| *c != '0');
+    let anchor: Option<usize> = if !has_dollar {
+        None
+    } else {
+        match fs {
+            Some(0) => Some(0),
+            Some(p) => slot_char.get(p).and_then(|&k| k.checked_sub(1)),
+            None => {
+                if last_ch == '$' {
+                    slot_char.last().copied()
+                } else {
+                    slot_char.get(indig.saturating_sub(2)).copied()
+                }
+            }
+        }
+    };
     let mut out = String::new();
     let mut past = false;
-    let mut islot = 0usize;
+    let mut si = 0usize;
     let mut fslot = 0usize;
-    let mut sig = false;
     let mut sign_seen = false;
     for k in 0..n {
         let c = chars[k];
         if c == '.' || c == 'V' {
             if c == '.' { out.push('.'); }
             past = true;
-        } else if is_dslot(k) && !past {
-            let d = *ipdigs.get(islot).unwrap_or(&'0');
-            islot += 1;
-            let sb = sig;
-            if d != '0' { sig = true; }
-            if c == 'Z' {
-                if d == '0' && !sb { out.push(' '); } else { out.push(d); }
-            } else if c == '$' {
-                match first_sig {
-                    None => out.push(' '),
-                    Some(fs) if k + 1 == fs => out.push('$'),
-                    Some(fs) if k < fs => out.push(' '),
-                    _ => out.push(d),
-                }
-            } else if c == '*' {
-                match first_sig {
-                    Some(fs) if k < fs => out.push('*'),
-                    None => out.push('*'),
-                    _ => out.push(d),
+        } else if is_slot(c) && !past {
+            let d = *ipd.get(si).unwrap_or(&'0');
+            let at_anchor = anchor == Some(k);
+            let left_of_anchor = anchor.map_or(false, |a| k < a);
+            si += 1;
+            if at_anchor {
+                out.push('$');
+            } else if left_of_anchor {
+                out.push(' ');
+            } else if c == 'Z' || c == '*' {
+                let sup = d == '0'
+                    && (fs.is_none() || si - 1 < fs.unwrap());
+                if sup {
+                    out.push(if c == 'Z' { ' ' } else { '*' });
+                } else {
+                    out.push(d);
                 }
             } else {
                 out.push(d);
             }
-        } else if is_dslot(k) {
+        } else if is_slot(c) {
             let d = *fpd.get(fslot).unwrap_or(&'0');
             fslot += 1;
             out.push(d);
         } else {
-            match c {
-                ',' => { if sig { out.push(','); } else { out.push(' '); } }
+            if anchor == Some(k) {
+                // the '$' anchor landed on a comma's character
+                out.push('$');
+            } else {
+                match c {
+                ',' => {
+                    // A comma shows only to the right of the first
+                    // significant digit's slot; zeros suppress it (and it
+                    // is consumed when it is the '$' anchor).
+                    let show = match fs {
+                        Some(p) => k > slot_char[p],
+                        None => false,
+                    };
+                    if show { out.push(','); } else { out.push(' '); }
+                }
                 'B' => out.push(' '),
                 '+' => { sign_seen = true; out.push(if neg { '-' } else { '+' }); }
                 '-' => { sign_seen = true; out.push(if neg { '-' } else { ' ' }); }
-                '$' | '*' => out.push(c),
                 _ => {}
+                }
             }
         }
     }
