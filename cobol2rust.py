@@ -96,8 +96,16 @@ def _clean_source(src):
         if len(l) >= 7 and l[:6].strip().isdigit() and l[6] != " ":
             l = l[7:]
         s = l.strip()
+        # Comment indicators: fixed format puts '*' in col 7 (the goldens
+        # use that form); a bare '*'/'--' at col 1 is the common free form.
+        # cobsmith also emits '*>' section comments at col 9, so '*>' is a
+        # comment at any indent. A plain '*' further right is NOT a comment
+        # -- cobsmith wraps continuation lines that start with '* operand',
+        # and swallowing those breaks expression parsing (fuzz seed 77).
         if s.startswith("*") or s.startswith("--"):
-            continue  # comment line
+            ind = len(l) - len(l.lstrip())
+            if s.startswith("*>") or ind in (0, 6):
+                continue
         # strip inline -- comments outside of string literals
         inq = False
         cut = len(l)
@@ -307,16 +315,29 @@ class Parser:
         self.expect_word("IDENTIFICATION")
         self.expect_word("DIVISION")
         self.expect_dot()
-        # identification entries: PROGRAM-ID. name. plus anything else up to '.'
-        while not self.at_dot() and self.peek()[0] != "eof":
-            w = self.next()[1].upper()
-            if w == "PROGRAM-ID":
-                self.expect_dot()
-                self.program = self.ident()
-            # skip rest of this entry
-            while not self.at_dot() and self.peek()[0] != "eof":
+        # Identification entries (PROGRAM-ID., AUTHOR., INSTALLATION.,
+        # DATE-WRITTEN., ...): each is terminated by a period. Skip them all
+        # up to the next DIVISION keyword or EOF, capturing the PROGRAM-ID
+        # value. (The old loop stopped at the first entry-terminating dot,
+        # so a second paragraph like AUTHOR. made it fall through to
+        # "expected PROCEDURE" -- a real gap the cobsmith fuzzer caught.)
+        while True:
+            t = self.peek()
+            if t[0] == "eof":
+                break
+            if t[0] == "word" and t[1].upper() in ("DATA", "PROCEDURE"):
+                break
+            if self.at_dot():
+                self.next()          # entry terminator; keep scanning
+                continue
+            if t[0] == "word" and t[1].upper() == "PROGRAM-ID":
                 self.next()
-        self.expect_dot()
+                if self.at_dot():
+                    self.next()
+                if self.peek()[0] in ("word", "string"):
+                    self.program = self.ident()
+                continue
+            self.next()              # any other entry name / value token
 
         if self.at_word("DATA"):
             self.parse_data_division()
@@ -426,6 +447,35 @@ class Parser:
                         f"line {self.peek()[2]}: OCCURS on a group item is "
                         "not supported yet")
                 self.next()
+
+        # Clause tail: USAGE (with or without the keyword) and VALUE may
+        # appear in either order -- cobsmith emits "PIC 9999 COMP-3 VALUE
+        # 8047". COMP-3 / PACKED-DECIMAL is accepted as DISPLAY-equivalent
+        # storage: cobol2rust models numbers as i64/f64 rather than physical
+        # packing, which affects layout only, not observable behaviour.
+        while True:
+            if self.at_word("USAGE"):
+                self.next()
+                self.eat_word("IS")
+            t = self.peek()
+            if t[0] == "word" and t[1].upper() in ("DISPLAY", "COMP-3",
+                                                   "PACKED-DECIMAL"):
+                self.next()
+                continue
+            if t[0] == "word" and t[1].upper() in (
+                    "COMP-1", "COMP-2", "COMP-4", "COMP-5", "COMP-6",
+                    "COMP-U", "BINARY", "INDEX", "POINTER", "NATIVE"):
+                raise CobolError(
+                    f"line {t[2]}: USAGE {t[1]} is not supported "
+                    "(cobol2rust models numbers as i64/f64; only DISPLAY "
+                    "and COMP-3 storage are handled)")
+            if self.at_word("VALUE") or self.at_word("VALUES"):
+                self.next()
+                self.eat_word("IS")
+                self.eat_word("ARE")
+                item["value"] = self.parse_item()
+                continue
+            break
 
         # OCCURS n [TO m] [TIMES] [DEPENDING ON var] -- tables (M5)
         if self.at_word("OCCURS"):
@@ -696,19 +746,27 @@ class Parser:
     def _parse_block(self, end_kw):
         body = []
         closed_by_period = False
+        # why the block ended: 'scope' (end_kw consumed), 'else', 'period',
+        # 'eof'. Callers may need the distinction -- e.g. st_if must not let
+        # a following ELSE bind to an IF already closed by its END-IF.
+        self._block_stop = None
         while True:
             t = self.peek()
             if t[0] == "eof":
                 closed_by_period = True
+                self._block_stop = "eof"
                 break
             if t[0] == "word" and t[1].upper() == end_kw:
                 self.next()
+                self._block_stop = "scope"
                 break
             if t[0] == "word" and t[1].upper() == "ELSE":
+                self._block_stop = "else"
                 break  # ELSE terminates the THEN branch of an IF
             if self.at_dot():
                 self.next()
                 closed_by_period = True
+                self._block_stop = "period"
                 break
             body.append(self.parse_stmt()[0])
         return body, closed_by_period
@@ -805,11 +863,14 @@ class Parser:
         giving = None
         if self.eat_word("GIVING"):
             giving = self.parse_item()
+        remainder = None
+        if self.eat_word("REMAINDER"):
+            remainder = self.parse_item()
         rounded = self.eat_word("ROUNDED")
         if giving is None:
             raise CobolError("DIVIDE: GIVING clause required in cobol2rust v1")
         return {"k": "divide", "a": a, "b": b, "giving": giving,
-                "rounded": rounded, "closed": False}
+                "remainder": remainder, "rounded": rounded, "closed": False}
 
     # COMPUTE
     def st_compute(self):
@@ -913,7 +974,13 @@ class Parser:
         closed = False
         if self.at_word("END-STRING"):
             self.next()
-            closed = True
+            # NB: a scope terminator does NOT close the sentence. The
+            # paragraph/block loop owns the trailing period and uses the
+            # statement's `closed` flag to end the paragraph. Setting
+            # closed=True here made `END-STRING.` leave a stray '.' that
+            # the next parse_stmt() rejected (cobsmith fuzz seed 12).
+            # We leave closed=False; the loop consumes the period via
+            # at_dot() and ends the paragraph itself.
         return {"k": "string", "parts": parts, "dest": dest,
                 "onsize": on_body, "notonsize": noton_body, "closed": closed}
 
@@ -961,7 +1028,8 @@ class Parser:
         closed = False
         if self.at_word("END-UNSTRING"):
             self.next()
-            closed = True
+            # scope terminator only -- see st_string note; the loop owns
+            # the trailing period (cobsmith fuzz seed 12).
         return {"k": "unstring", "src": src, "delim": delim, "dests": dests,
                 "count": count, "counts": counts,
                 "onsize": on_body, "notonsize": noton_body, "closed": closed}
@@ -1001,6 +1069,12 @@ class Parser:
                 break
             if self.at_word("END-EVALUATE"):
                 self.next()
+                # the period terminating the END-EVALUATE sentence belongs
+                # to us; leaving it behind made the next statement parse
+                # fail with "expected a statement, found '.'" (cobsmith
+                # fuzz seed 6).
+                if self.at_dot():
+                    self.next()
                 break
             if not self.at_word("WHEN"):
                 raise CobolError(f"line {t[2]}: expected WHEN in EVALUATE, "
@@ -1111,7 +1185,11 @@ class Parser:
         self.eat_word("THEN")
         then_body, closed = self._parse_block("END-IF")
         else_body = None
-        if self.at_word("ELSE"):
+        # An explicit END-IF fully closes this IF, so a following ELSE
+        # belongs to the enclosing IF instead (nested IF/END-IF/ELSE --
+        # cobsmith fuzz seed 11). Only an ELSE after an unterminated THEN
+        # body binds to this IF.
+        if self.at_word("ELSE") and self._block_stop != "scope":
             self.next()
             else_body, closed2 = self._parse_block("END-IF")
             closed = closed or closed2
@@ -1403,7 +1481,7 @@ class Parser:
         closed = False
         if self.at_word("END-READ"):
             self.next()
-            closed = True
+            # scope terminator only -- see st_string note (cobsmith fuzz).
         return {"k": "read", "file": fname, "into": into, "atend": atend,
                 "atend_para": atend_para, "notend": notend, "closed": closed}
 
@@ -1416,7 +1494,7 @@ class Parser:
         closed = False
         if self.at_word("END-WRITE"):
             self.next()
-            closed = True
+            # scope terminator only -- see st_string note (cobsmith fuzz).
         return {"k": "write", "name": name, "frm": frm, "closed": closed}
 
     def st_rewrite(self):
@@ -1468,7 +1546,7 @@ class Parser:
         closed = False
         if self.at_word("END-INSPECT"):
             self.next()
-            closed = True
+            # scope terminator only -- see st_string note (cobsmith fuzz).
         return {"k": "inspect", "tgt": tgt, "clauses": clauses,
                 "closed": closed}
 
@@ -1738,7 +1816,8 @@ class CodeGen:
         dt = dest["type"]
         if dt == "str":
             if st == "str":
-                return f"pad_str({code}, {dest['len']})"
+                # borrow: fields are String, pad_str wants &str (fuzz E0308)
+                return f"pad_str(&({code}), {dest['len']})"
             if st == "i64":
                 return f"({code}.to_string())"
             return f"fmt_f64({code}, {dest['dec']})"
@@ -1981,6 +2060,16 @@ class CodeGen:
             if s.get("rounded"):
                 dv, t = self._apply_rounded(dv, t, git)
             lines = self.store(s["giving"], dv, t, git) + [f"pc = {ft};"]
+            # REMAINDER: remainder of the integer quotient (COBOL truncates
+            # toward zero; Rust's % and .trunc() match that sign convention).
+            rem = s.get("remainder")
+            if rem is not None:
+                rt = self.item(rem)
+                if t == "f64":
+                    rv = f"({ac} - ({ac} / {bc}).trunc() * {bc})"
+                else:
+                    rv = f"({ac} % {bc})"
+                lines += self.store(rem, rv, t, rt)
             self.L(i, "DIVIDE ... GIVING", lines)
 
         elif k == "compute":
@@ -2063,7 +2152,7 @@ class CodeGen:
             if dit["type"] == "i64":
                 lines = [f"ctx.{dit['field']} = __today().parse().unwrap_or(0);"]
             elif dit["type"] == "str":
-                lines = [f"ctx.{dit['field']} = pad_str(__today(), "
+                lines = [f"ctx.{dit['field']} = pad_str(&__today(), "
                          f"{dit['len']});"]
             else:
                 raise CobolError("ACCEPT FROM DATE: destination must be "

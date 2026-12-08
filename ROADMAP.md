@@ -5,7 +5,8 @@
 
 ## Current status: MILESTONES M0-M8 COMPLETE ✅
 
-Last verified: golden suite **29/29 green** (`python run_tests.py`); release
+Last verified: golden suite **29/29 green** (`python run_tests.py`); cobsmith
+fuzz suite **robustness 40/40 green** (`python fuzz_differential.py`); release
 zip `dist/cobol2rust-<ver>.zip` smoke-tested from a fresh extract,
 including evalfalse, testafter, thru, countstest, inspecttest, stringtest,
 sizetest (ON/NOT ON SIZE ERROR + MOVE truncation), filetest (FD/OPEN/
@@ -180,3 +181,10 @@ architecture change; log blockers at the bottom instead of stopping.
   "30", not "0030") — suite-wide convention; proper editing is M6
 - rustc via GNU toolchain on this box: `rustup run
   stable-x86_64-pc-windows-gnu rustc ...` (no MSVC linker)
+- **Differential vs GnuCOBOL** (`fuzz_differential.py`): robustness gauntlet
+  is 40/40 green, but stdout matches GnuCOBOL on only ~17% of random
+  cobsmith programs. Gap taxonomy: **LINECOUNT/control-flow** (dominant —
+  one runtime executes a paragraph/loop body the other skips), **NUMERIC**
+  (mostly the known integer-DISPLAY zero-pad convention above), **OTHER**.
+  These are tracked as a correctness metric, not run failures; see AGENTS.md
+  "Fuzz / differential testing". Closing them is future work.

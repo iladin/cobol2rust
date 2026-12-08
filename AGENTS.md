@@ -83,6 +83,39 @@ CI: `.github/workflows/ci.yml` runs `run_tests.py` on ubuntu + windows.
    (no hardcoded `.exe`, no `\r\n` literals, goldens are LF via
    `.gitattributes`).
 
+## Fuzz / differential testing (cobsmith + GnuCOBOL)
+
+`fuzz_differential.py` is a broader test than the golden suite. It uses
+`cobsmith` (`C:\git\cobsmith`, a random-but-structurally-valid COBOL program
+generator) and runs each generated program two ways, then compares:
+
+  * **Robustness gauntlet (hard gate).** cobol2rust must accept the program,
+    `rustc` must compile the emitted Rust, and the binary must run to
+    completion without panicking / non-zero exit / hanging. This catches
+    codegen bugs the 29 golden examples never reach (e.g. the `pad_str`
+    E0308 borrow error). **Bar: 40/40 green.**
+  * **Differential layer (correctness metric).** GnuCOBOL (`cobc -x`)
+    compiles + runs the same program; stdout is compared after normalization
+    (CRLF + trailing spaces dropped). cobol2rust is an *approximating subset*
+    compiler, so mismatches are reported as a match-rate metric with a gap
+    taxonomy (LINECOUNT / NUMERIC / OTHER), **not** as run failures. Pass
+    `--strict-diff` to gate on them too.
+
+```
+python fuzz_differential.py                 # 100 seeds, auto-detect cobsmith + GnuCOBOL
+python fuzz_differential.py --seeds 40      # robustness gate + differential metric
+python fuzz_differential.py --no-diff       # robustness only (no GnuCOBOL needed)
+python fuzz_differential.py --strict-diff   # also fail on stdout mismatches
+```
+
+GnuCOBOL is auto-detected (`--gnucobol DIR`, `cobc` on PATH, or a studio
+sandbox download); if it is missing the suite degrades to robustness-only.
+Current dominant gap class is **LINECOUNT** (control-flow divergence — one
+implementation executed a paragraph / loop body the other did not); most
+NUMERIC gaps are the known "integer DISPLAY does not zero-pad" convention
+(see ROADMAP blockers), not bugs. Run this after any codegen / control-flow
+change, and keep the robustness gauntlet green.
+
 ## Common failure modes (seen before, don't repeat)
 
 - New verb word missing from `STMT_KEYWORDS` → previous statement eats it.
@@ -106,7 +139,10 @@ CI: `.github/workflows/ci.yml` runs `run_tests.py` on ubuntu + windows.
   `%`-formatting for generated Rust snippets (see INSPECT/UNSTRING codegen).
 - `ctx` String fields are NOT Copy: never move them (`ctx.x = ctx.x` is a
   borrow error) — clone with `.to_string()` before transforming.
-- `pad_str` takes `&str`: call `pad_str("", len)`, never `pad_str(String::new(), len)`.
+- `pad_str` takes `&str`: call `pad_str("", len)`, never `pad_str(String::new(), len)`,
+  and borrow String *fields* too — `pad_str(&(ctx.field), len)`. `CodeGen.conv()`
+  emits `pad_str(&({code}), …)` for the str→str MOVE path; passing an owned
+  `String` field is an E0308 (cobsmith fuzz). Same for `pad_str(&__today(), …)`.
 - SORT codegen uses `sort_by` (STABLE) — never `sort_unstable_by`, so equal
   elements keep input order. String elements are space-padded to their PIC
   width, so plain `a.cmp(b)` is already COBOL-correct; f64 needs
