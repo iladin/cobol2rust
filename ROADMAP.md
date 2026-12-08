@@ -122,6 +122,19 @@ and `windows-latest` for every push/PR to `main`.
       +/- sign slots; verified edittest
 - [x] FROM DATE (ACCEPT) — `__today()` Hinnant date → YYYYMMDD into PIC 9
       or padded PIC X field; verified accepttest
+- [x] Fixed-width numeric truncation on store (GnuCOBOL semantics) —
+      conv() keeps only the low-order PIC digits (unsigned fields drop
+      the sign); floats truncate at the implied decimal point; edit
+      PICs excluded (formatted at DISPLAY time). GC-verified via
+      probes: payroll, stress, editmisc, roundedtest
+- [x] DISPLAY zero-pad convention — integer PICs pad to width
+      ({:0W}), signed ints/floats show +/- ({:+0W}); 13 goldens
+      regenerated; fuzz match 25% -> 50% over 100 seeds
+- Known gaps vs GnuCOBOL: X-field DISPLAY trims trailing blanks
+      mid-line (GC keeps padding); INSPECT REPLACING FIRST diverges
+      (inspecttest golden records c2r behaviour); edit-PIC overflow
+      left-truncation ($$$9.99 + 1234.56: GC shows $234.56); ACCEPT
+      FROM DATE is YYYYMMDD here vs GC storing a shorter form
 - [x] CALL "C" passthrough — OUT of scope, documented (see non-goals;
       dynamic/interprogram CALL is not supported in v1)
 - [x] COPY replacement (textual, simple) — `COPY name.` line expanded from
@@ -177,14 +190,13 @@ architecture change; log blockers at the bottom instead of stopping.
 - DIVIDE requires GIVING (no in-place divide yet)
 - SEARCH ALL is a linear scan (same results as binary for correct
   programs; KEY IS is parsed but not indexed)
-- Integer DISPLAY does not zero-pad to PIC width (9(4) value 30 shows
-  "30", not "0030") — suite-wide convention; proper editing is M6
+- Integer DISPLAY zero-padding: IMPLEMENTED (M6) — integer PICs pad
+  to width ("0030"), signed ints show +/-, and stores truncate to PIC
+  capacity GnuCOBOL-style (see M6 bullets below)
 - rustc via GNU toolchain on this box: `rustup run
   stable-x86_64-pc-windows-gnu rustc ...` (no MSVC linker)
-- **Differential vs GnuCOBOL** (`fuzz_differential.py`): robustness gauntlet
-  is 40/40 green, but stdout matches GnuCOBOL on only ~17% of random
-  cobsmith programs. Gap taxonomy: **LINECOUNT/control-flow** (dominant —
-  one runtime executes a paragraph/loop body the other skips), **NUMERIC**
-  (mostly the known integer-DISPLAY zero-pad convention above), **OTHER**.
-  These are tracked as a correctness metric, not run failures; see AGENTS.md
-  "Fuzz / differential testing". Closing them is future work.
+- **Differential vs GnuCOBOL** (`fuzz_differential.py`): robustness
+  gauntlet 100/100 green; stdout matches GnuCOBOL on ~50% of random
+  cobsmith programs (was ~25% before M6 store-truncation + display
+  zero-padding; remaining gaps: string-field trailing-blank trimming,
+  INSPECT REPLACING FIRST, edit-PIC overflow, ACCEPT date format)
