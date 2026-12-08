@@ -92,8 +92,8 @@ generator) and runs each generated program two ways, then compares:
   * **Robustness gauntlet (hard gate).** cobol2rust must accept the program,
     `rustc` must compile the emitted Rust, and the binary must run to
     completion without panicking / non-zero exit / hanging. This catches
-    codegen bugs the 29 golden examples never reach (e.g. the `pad_str`
-    E0308 borrow error). **Bar: 40/40 green.**
+    codegen bugs the 30 golden examples never reach (e.g. the `pad_str`
+    E0308 borrow error). **Bar: 100/100 green** (default seed count).
   * **Differential layer (correctness metric).** GnuCOBOL (`cobc -x`)
     compiles + runs the same program; stdout is compared after normalization
     (CRLF + trailing spaces dropped). cobol2rust is an *approximating subset*
@@ -186,9 +186,23 @@ change, and keep the robustness gauntlet green.
   FIRST, then `ctx.field.get_mut(i)` — evaluating inside the mutable
   borrow of ctx trips the borrow checker. Out-of-bounds reads are
   bounds-safe via `.get(i).unwrap_or(default)` (writes silently skip).
-- Integer DISPLAY is unpadded by suite convention (countstest `1110`,
-  timestest `inline done: 3`); don't "fix" padding without regenerating
-  every affected golden — proper PIC editing is an M6 feature.
+- Integer DISPLAY zero-pads to the PIC width (M6): `{:+0W}` signed /
+  `{:0W}` unsigned; goldens encode the padded form — don't "unpad".
+- **Baked control-flow exits are position bugs**: `_assign_one` gives
+  `perform_varying.exit_id` / `perform_call` return addresses their
+  PARSE-TIME next id. When the loop/PERFORM is the LAST statement of an
+  IF then-branch, that id IS the else-branch label — the loop exit fell
+  into the ELSE code and `PERFORM para` returned straight into it.
+  `emit_stmts` retargets compound exits at EMIT time; any new compound
+  stmt with a baked exit/return label MUST be in that retarget list
+  (and `perform_call` must push the `ft` parameter, never `i + 1`).
+  Symptom class: output has EXTRA lines / wrong branch taken (vs the
+  "missing lines" silent-exit class above).
+- `__trunc_f64`'s render precision must SHRINK with magnitude: f64
+  carries ~16 significant digits, so a 6-digit float's repr noise sits
+  at the 11th decimal — rendering dec+9 places prints the noise and
+  truncates it away (-641223.928 -> .927). Hence `extra =
+  (15 - idig - dec).clamp(1, 9)`; don't restore a constant 9.
 - **`AT END` is a statement terminator**: `at_stmt_boundary` must stop
   before an `AT` + `END` pair, or the previous statement (DISPLAY,
   INITIALIZE, ...) swallows `AT` as a data name and `parse_stmt` then

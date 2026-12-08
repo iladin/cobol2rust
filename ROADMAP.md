@@ -3,10 +3,11 @@
 > Goal: a self-contained COBOL→Rust compiler (single Python file, no deps)
 > that compiles a useful subset of COBOL 85/2002 to native Rust binaries.
 
-## Current status: MILESTONES M0-M8 COMPLETE ✅
+## Current status: MILESTONES M0-M9 COMPLETE ✅
 
-Last verified: golden suite **29/29 green** (`python run_tests.py`); cobsmith
-fuzz suite **robustness 40/40 green** (`python fuzz_differential.py`); release
+Last verified: golden suite **30/30 green** (`python run_tests.py`); cobsmith
+fuzz suite **robustness 100/100** and **stdout match vs GnuCOBOL 100/100**
+over 100 random programs (`python fuzz_differential.py`); release
 zip `dist/cobol2rust-<ver>.zip` smoke-tested from a fresh extract,
 including evalfalse, testafter, thru, countstest, inspecttest, stringtest,
 sizetest (ON/NOT ON SIZE ERROR + MOVE truncation), filetest (FD/OPEN/
@@ -130,11 +131,11 @@ and `windows-latest` for every push/PR to `main`.
 - [x] DISPLAY zero-pad convention — integer PICs pad to width
       ({:0W}), signed ints/floats show +/- ({:+0W}); 13 goldens
       regenerated; fuzz match 25% -> 50% over 100 seeds
-- Known gaps vs GnuCOBOL: X-field DISPLAY trims trailing blanks
-      mid-line (GC keeps padding); INSPECT REPLACING FIRST diverges
-      (inspecttest golden records c2r behaviour); edit-PIC overflow
-      left-truncation ($$$9.99 + 1234.56: GC shows $234.56); ACCEPT
-      FROM DATE is YYYYMMDD here vs GC storing a shorter form
+- [x] All former known gaps closed (M9): X-field DISPLAY keeps full
+      width (GC parity); INSPECT REPLACING FIRST matches GC; edit-PIC
+      overflow truncates like GC ($$$9.99 + 1234.56 -> $234.56, 459/459
+      edit-PIC matrix); ACCEPT FROM DATE decomposes year/month/day
+      like GC
 - [x] CALL "C" passthrough — OUT of scope, documented (see non-goals;
       dynamic/interprogram CALL is not supported in v1)
 - [x] COPY replacement (textual, simple) — `COPY name.` line expanded from
@@ -161,6 +162,27 @@ and `windows-latest` for every push/PR to `main`.
       `SORT ... USING/GIVING` (file-to-file sort).
 - [x] `run_tests.py` made platform-agnostic (no `.exe` suffix off Windows,
       `rustc` from PATH on CI) so the same harness runs in GitHub Actions.
+
+### M9 — GnuCOBOL parity gauntlet (DONE ✅)
+- [x] Edit-PIC matrix vs GnuCOBOL **459/459** — floating `$` anchor in
+      character space (comma positions, fs=0 drops the leading digit),
+      store-time truncation for edit PICs, representation-error-proof
+      float truncation
+- [x] INSPECT TALLYING promotes i64 counts to f64 for float counters
+      (was E0277 `f64 + i64` in generated Rust)
+- [x] X-field DISPLAY at full width (GC keeps padding); goldens
+      regenerated
+- [x] `__trunc_f64` magnitude-aware noise rounding: the extra-digit
+      render count shrinks with the integer-part size, so 6-7 digit
+      values no longer truncate their own repr noise
+      (-641223.928 -> .927 fixed)
+- [x] Control-flow exits retargeted at emit time: a PERFORM VARYING or
+      PERFORM paragraph that is the LAST statement of an IF branch now
+      exits/returns past END-IF instead of falling into / returning to
+      the ELSE code (two distinct baked-id bugs)
+- [x] `ifperform` golden locks all three M9 fixes against GnuCOBOL
+- Result: differential stdout match vs GnuCOBOL went ~50% -> 94% ->
+  **100/100** over the cobsmith fuzz gauntlet
 
 ## Explicit non-goals (v1)
 - CICS/DB2/SQL embedded, REPORT WRITER, dynamic CALL,
@@ -196,7 +218,8 @@ architecture change; log blockers at the bottom instead of stopping.
 - rustc via GNU toolchain on this box: `rustup run
   stable-x86_64-pc-windows-gnu rustc ...` (no MSVC linker)
 - **Differential vs GnuCOBOL** (`fuzz_differential.py`): robustness
-  gauntlet 100/100 green; stdout matches GnuCOBOL on ~50% of random
-  cobsmith programs (was ~25% before M6 store-truncation + display
-  zero-padding; remaining gaps: string-field trailing-blank trimming,
-  INSPECT REPLACING FIRST, edit-PIC overflow, ACCEPT date format)
+  gauntlet 100/100 green; stdout matches GnuCOBOL on **100/100** random
+  cobsmith programs (was ~50% before M9; the former remaining gaps --
+  string-field trailing-blank trimming, INSPECT REPLACING FIRST,
+  edit-PIC overflow, ACCEPT date format -- plus large-magnitude float
+  truncation and IF/ELSE loop+paragraph exits are all closed, see M9)

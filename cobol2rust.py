@@ -1743,7 +1743,17 @@ class CodeGen:
                     rc = f"({rc} as f64)"
                 return f"({lc} {node['op']} {rc})", "f64"
             if node["op"] == "/":
-                return f"({lc} / {rc})", "i64"
+                # COBOL division is EXACT: the quotient may carry fraction
+                # digits (6002 / 8 = 750.25); truncation/rounding happens
+                # at store time against the recipient's PIC, not here.
+                # Integer division would silently drop the fraction
+                # (fuzz seed 5: COMPUTE into PIC 999V9 gave 750.0 vs GC
+                # 750.2).
+                if lt == "i64":
+                    lc = f"({lc} as f64)"
+                if rt == "i64":
+                    rc = f"({rc} as f64)"
+                return f"({lc} / {rc})", "f64"
             return f"({lc} {node['op']} {rc})", "i64"
         if k == "cmp":
             lc, lt = self.expr(node["l"])
@@ -2056,7 +2066,12 @@ class CodeGen:
                 # (and paragraph ends) work when the compound stmt is last.
                 if s["k"] == "if":
                     s["end_id"] = fallthrough
-                elif s["k"] == "perform_until":
+                elif s["k"] in ("perform_until", "perform_varying"):
+                    # A loop that is the block's last statement must exit to
+                    # the block's fallthrough, not to its parse-time next id:
+                    # inside an IF ... ELSE, the then-branch's parse-time
+                    # successor IS the else branch, so an unretargeted
+                    # PERFORM VARYING exit would fall into the ELSE code.
                     s["exit_id"] = fallthrough
                 self.emit_stmt(s, fallthrough)
             else:
@@ -2128,10 +2143,17 @@ class CodeGen:
             bc, bt = self.expr(s["b"])
             ac, bc, t = self.unify(ac, at, bc, bt)
             git = self.item(s["giving"])
-            dv = f"({ac} / {bc})"
+            # Exact division: divide in f64 so a fractional quotient
+            # survives to the store, where the recipient PIC truncates it
+            # (DIVIDE 6002 BY 8 GIVING x with x PIC 999V9 -> 750.2, not
+            # 750.0).  REMAINDER below still uses integer semantics.
+            if t == "i64":
+                dv = f"(({ac} as f64) / ({bc} as f64))"
+            else:
+                dv = f"({ac} / {bc})"
             if s.get("rounded"):
                 dv, t = self._apply_rounded(dv, t, git)
-            lines = self.store(s["giving"], dv, t, git) + [f"pc = {ft};"]
+            lines = self.store(s["giving"], dv, "f64", git) + [f"pc = {ft};"]
             # REMAINDER: remainder of the integer quotient (COBOL truncates
             # toward zero; Rust's % and .trunc() match that sign convention).
             rem = s.get("remainder")
@@ -2467,8 +2489,12 @@ class CodeGen:
             if target is None:
                 names = ", ".join(self.para_label) or "(none)"
                 raise CobolError(f"paragraph {s['para']} not found (known: {names})")
+            # Return address is the EMIT-TIME fallthrough, not i+1: when
+            # the PERFORM is the last statement of an IF then-branch, i+1
+            # is the else_id -- the paragraph would return straight into
+            # the ELSE code instead of past END-IF.
             self.L(i, f"PERFORM {s['para']}",
-                   f"ret_stack.push({i + 1}); pc = {target};")
+                   f"ret_stack.push({ft}); pc = {target};")
 
         elif k == "goto":
             target = self.para_label.get(s["para"])
@@ -2759,8 +2785,16 @@ fn fmt_f64(v: f64, dec: u32) -> String {
 // hair short of the decimal one (MOVE -9.87 -> -986.9999.. -> -986).  We
 // render with extra digits -- which rounds away that representation noise --
 // then cut the string at `dec` places, so genuine truncation is preserved.
+// The extra-digit count must shrink as the magnitude grows: f64 carries
+// ~16 significant digits, so noise sits around 10^(idigits-16) -- for a
+// 6-digit integer part with dec=3, 9 extra digits render the noise itself
+// (-641223.927999999956) and truncate it away (-> .927).  Capping the
+// render at 15 - idigits places keeps the noise rounded off the string.
 fn __trunc_f64(x: f64, dec: u32) -> f64 {
-    let s = format!("{:.*}", (dec + 9) as usize, x);
+    let mag = x.abs();
+    let idig = if mag >= 1.0 { mag.log10().floor() as i32 + 1 } else { 0 };
+    let extra = (15 - idig - dec as i32).clamp(1, 9);
+    let s = format!("{:.*}", (dec as i32 + extra) as usize, x);
     let (s, neg) = if let Some(r) = s.strip_prefix('-') {
         (r.to_string(), true)
     } else {
