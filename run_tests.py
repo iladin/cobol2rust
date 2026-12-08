@@ -56,8 +56,7 @@ def run_one(name, regen=False):
                        capture_output=True, text=True)
     if r.returncode != 0:
         return "FAIL", f"rustc: {r.stderr.strip()[:500]}"
-    r = subprocess.run(["./" + exe] if not IS_WIN else [exe],
-                       capture_output=True, text=True, timeout=10)
+    r = subprocess.run([exe], capture_output=True, text=True, timeout=10)
     out = r.stdout
     if regen:
         os.makedirs(EXP, exist_ok=True)
