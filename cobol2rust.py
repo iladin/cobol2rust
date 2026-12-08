@@ -731,6 +731,27 @@ class Parser:
                 continue
             stmt, closed = self.parse_stmt()
             cur["body"].append(stmt)
+            if cur["name"] is not None:
+                # Inside a *named* paragraph.  In COBOL a period terminates a
+                # *sentence*, never a paragraph: a paragraph runs from its
+                # header to the next paragraph/section header or the end of
+                # the PROCEDURE DIVISION.  So keep accumulating statements
+                # here instead of splitting on every period -- otherwise
+                # `PERFORM para` (and PERFORM THRU / n TIMES para) would jump
+                # to the paragraph's first sentence and its <end> marker would
+                # pop the return stack after just that one statement, skipping
+                # the rest of the paragraph.  (cobsmith fuzz seed 1: the
+                # `PERFORM P03-LOGIC.` that ends the implicit main only ran
+                # P03-LOGIC's first COMPUTE and then fell through to P01-LOGIC,
+                # so the program printed an extra line and never hit the
+                # paragraph's STOP RUN.)  The period, if any, is consumed by
+                # the statement itself (closed) or eaten here; an unnamed
+                # (implicit-main) chunk keeps the historical per-sentence
+                # split, which is laid out sequentially and falls through
+                # anyway, so it never suffers the PERFORM bug.
+                if not closed and self.at_dot():
+                    self.next()
+                continue
             if closed:
                 self.paragraphs.append(cur)
                 cur = {"name": None, "body": []}
