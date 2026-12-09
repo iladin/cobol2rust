@@ -6,10 +6,11 @@
 ## Current status: MILESTONES M0-M10 COMPLETE ✅
 
 Last verified: golden suite **32/32 green** (`python run_tests.py`);
-cobsmith fuzz suite **robustness 800/800** and **stdout match vs GnuCOBOL
-799/800** over 800 random programs (`python fuzz_differential.py` --
-seeds 1-400: 400/400; seeds 401-800: 399/400, the one gap being the
-documented division-boundary precision case, see M10);
+cobsmith fuzz suite **robustness 1200/1200** and **stdout match vs
+GnuCOBOL 1199/1200 (99.92%)** over 1200 random programs
+(`python fuzz_differential.py` -- seeds 1-400: 400/400; 401-800:
+399/400; 801-1200: 400/400; the one gap being the documented
+division-boundary precision case, see M10);
 release
 zip `dist/cobol2rust-<ver>.zip` smoke-tested from a fresh extract,
 including evalfalse, testafter, thru, countstest, inspecttest, stringtest,
@@ -214,8 +215,18 @@ and `windows-latest` for every push/PR to `main`.
 - Result: **400/400** differential match + robustness (was 396/400)
 - [x] Gauntlet widened to **800 seeds** (401-800 fresh): **399/400** --
       one NUMERIC gap, seed 763, fully root-caused (below)
+- [x] Gauntlet widened again to **1200 seeds** (801-1200 fresh): found
+      seed 1085 -- `DIVIDE ... GIVING` **aliasing the dividend** stored
+      the quotient before the REMAINDER was computed, clobbering the
+      dividend (`DIVIDE NAW65 BY 8944 GIVING NAW65 REMAINDER FAX49`:
+      ours R=0, GC R=60.30). Fixed by computing the remainder into a
+      temporary before the quotient store (GnuCOBOL computes both
+      results from the original operands, stores quotient then
+      remainder). divideremtest cases 8-9 pin it. Post-fix re-verification:
+      1-400: 400/400, 401-800: 399/400, 801-1200: 400/400
+      -> **1199/1200 overall (99.92%)**, robustness 1200/1200
 
-### Known gap: division-boundary precision (seed 763, 1/800)
+### Known gap: division-boundary precision (seed 763; 1/1200 overall)
 GnuCOBOL evaluates COMPUTE/DIVIDE in truncated high-precision **decimal**
 arithmetic; cobol2rust evaluates in **f64**. When a non-terminating quotient
 is multiplied back out to an exact integer, GC's truncated decimal stays

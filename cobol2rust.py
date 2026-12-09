@@ -2166,7 +2166,6 @@ class CodeGen:
                 dv = f"({ac} / {bc})"
             if s.get("rounded"):
                 dv, t = self._apply_rounded(dv, t, git)
-            lines = self.store(s["giving"], dv, "f64", git) + [f"pc = {ft};"]
             # REMAINDER (GnuCOBOL semantics): the quotient is truncated to
             # the GIVING field's decimal scale d, and the remainder is
             # dividend - divisor * that quotient -- equivalently
@@ -2176,7 +2175,17 @@ class CodeGen:
             # stored quotient overflows to 32.2; 7/2 GIVING 9(5) -> 1.
             # Rust's % truncates toward zero like COBOL and keeps the
             # dividend's sign, matching GnuCOBOL's convention.
+            #
+            # The remainder value is computed into a temporary BEFORE the
+            # quotient store: GIVING may alias the dividend (fuzz seed
+            # 1085: DIVIDE NAW65 BY 8944 GIVING NAW65 REMAINDER FAX49 --
+            # storing the quotient first clobbered the dividend before
+            # the remainder read it).  GnuCOBOL computes both results
+            # from the original operands, then stores quotient then
+            # remainder; remainder-last keeps GIVING/REMAINDER aliasing
+            # winning with the remainder (divideremtest case 4).
             rem = s.get("remainder")
+            pre, post = [], []
             if rem is not None:
                 rt = self.item(rem)
                 gdec = git.get("dec", 0) if git.get("type") == "f64" else 0
@@ -2189,7 +2198,11 @@ class CodeGen:
                     else:
                         rv = f"((({ac}) * {p}.0) % ({bc}) / {p}.0)"
                     rvt = "f64"
-                lines += self.store(rem, rv, rvt, rt)
+                tmp = f"__rem{i}"
+                pre = [f"let {tmp} = {rv};"]
+                post = self.store(rem, tmp, rvt, rt)
+            lines = (pre + self.store(s["giving"], dv, "f64", git)
+                     + [f"pc = {ft};"] + post)
             self.L(i, "DIVIDE ... GIVING", lines)
 
         elif k == "compute":

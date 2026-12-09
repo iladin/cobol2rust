@@ -42,4 +42,14 @@
            MOVE 10 TO X.
            DIVIDE X BY 3 GIVING QD REMAINDER RI.
            DISPLAY "7 Q=" QD " R=" RI.
+      * GIVING aliases the dividend (fuzz seed 1085): the quotient
+      * store must not clobber the dividend before the remainder is
+      * computed.  60.30/8944: Q=0.00, R=(6030 mod 8944)/100=60.30
+           MOVE 60.30 TO QD.
+           DIVIDE QD BY 8944 GIVING QD REMAINDER RM.
+           DISPLAY "8 Q=" QD " R=" RM.
+      * integer-scale variant of the same aliasing
+           MOVE 60 TO QI.
+           DIVIDE QI BY 8944 GIVING QI REMAINDER RI.
+           DISPLAY "9 Q=" QI " R=" RI.
            STOP RUN.
