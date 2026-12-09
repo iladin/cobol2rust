@@ -241,6 +241,7 @@ quotients (7/2*2) and plain truncations agree. Both readings are
 standard-conforming (division precision is implementation-defined). A
 full-parity fix needs scaled-decimal (i128) arithmetic through codegen --
 candidate **M11**; not attempted (0.125% of corpus, large blast radius).
+(Scoped plan + go/no-go in the Decision record below.)
 
 Also found while bisecting seed 763:
 - `RF` and `RD` are **reserved words for cobc's parser** (rejected as data
@@ -262,6 +263,50 @@ deterministic and safe, but divergent from GC's undefined behavior.
 Not fixable (GC's garbage depends on its internal struct layout) and
 not worth fixing; the divergence is one-sided (GC reads garbage, we
 read zero). Gauntlet state after 1600 seeds: **1599/1600 (99.94%)**.
+
+### Decision record (2026-12-08): M11 vs GC-UB emulation
+
+The two remaining gauntlet gaps (seeds 763 and 1567) each have exactly
+one candidate fix. Both were evaluated; the decision:
+
+**GC-UB emulation (seed 1567): WON'T-FIX, permanently.**
+Reproducing GC's out-of-bounds garbage read would require replicating
+GnuCOBOL's internal WORKING-STORAGE struct layout (field order,
+alignment, padding, runtime descriptors) bit-for-bit inside `__Ctx`.
+That is undefined behavior in C: the observed -602.26 is an accident of
+one GnuCOBOL build on one platform -- a different GC version, compiler,
+or machine yields different garbage. Emulating it means chasing one
+build's accidental memory contents (not a specification), against our
+own goal of compiling to *safe, deterministic* Rust. The divergence
+stays documented as one-sided (GC reads garbage, we read zero).
+Optional cheap adjacent hardening, NOT implemented: reject *literal*
+out-of-bounds subscripts at compile time to match cobc's "subscript out
+of bounds" diagnostic. Does not close seed 1567 (variable subscript).
+
+**M11 scaled-decimal arithmetic (seed 763): DEFERRED -- only if the
+project goal shifts from "GnuCOBOL-compatible reference compiler" to
+"production-grade COBOL->Rust for real workloads."**
+For parity's sake alone it is not worth it (1 seed in 1600; both gaps
+root-caused and documented). But it is the only remaining investment
+that makes the compiler *more correct* rather than more faithful to
+someone else's UB: f64 intermediates are a genuine hazard for financial
+COBOL (values > 2^53 lose precision; decimal fractions like 0.1 are not
+representable; store-truncation depends on float representation luck).
+If undertaken, do the SCOPED variant first:
+1. Reverse-engineer GC's division quotient-scale rule empirically via
+   divprec-style microtests (GC carries >= 18 truncated digits;
+   `0.515463917525773195 x 485 = 249.999...99575`).
+2. Add a `Dec` runtime type (i128 + scale) to the prelude: exact
+   add/sub/mul, truncated-decimal div.
+3. Codegen switch ONLY for division-containing COMPUTE/DIVIDE
+   intermediates -- storage stays i64/f64, store-time `conv()` and
+   DISPLAY paths unchanged (much smaller blast radius than a full
+   storage-level overhaul).
+4. Regression gate (hard): full 32-golden suite + 1600-seed
+   differential gauntlet; any output drift is a bug to fix, never a
+   baseline to re-cut.
+5. Only then consider expanding to storage-level `Dec` (which would
+   also lift the 18-digit PIC ceiling to ~38 via i128).
 
 ## Explicit non-goals (v1)
 - CICS/DB2/SQL embedded, REPORT WRITER, dynamic CALL,
