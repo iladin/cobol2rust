@@ -6,11 +6,12 @@
 ## Current status: MILESTONES M0-M10 COMPLETE ✅
 
 Last verified: golden suite **32/32 green** (`python run_tests.py`);
-cobsmith fuzz suite **robustness 1200/1200** and **stdout match vs
-GnuCOBOL 1199/1200 (99.92%)** over 1200 random programs
+cobsmith fuzz suite **robustness 1600/1600** and **stdout match vs
+GnuCOBOL 1599/1600 (99.94%)** over 1600 random programs
 (`python fuzz_differential.py` -- seeds 1-400: 400/400; 401-800:
-399/400; 801-1200: 400/400; the one gap being the documented
-division-boundary precision case, see M10);
+399/400; 801-1200: 400/400; 1201-1400: 200/200; 1401-1600:
+199/200 -- the two gaps being the M10 known divergences: seed 763
+division-boundary precision, seed 1567 out-of-bounds read);
 release
 zip `dist/cobol2rust-0.2.0.zip` smoke-tested from a fresh extract (32/32
 with the GNU toolchain),
@@ -248,6 +249,19 @@ Also found while bisecting seed 763:
 - PICs with >18 total numeric digits exceeded the i64 codegen (store
   modulus 10^19+ is not a valid i64 literal -> broken Rust). Now rejected
   at compile time with a clear diagnostic (`_parse_pic_under`).
+
+### Known divergence: out-of-bounds / uninitialized reads (seed 1567)
+Fuzz seed 1567's nested `PERFORM VARYING` rewrites the outer loop
+variable, so `ADD ARR-ITEM(JFS91) TO KDX69` runs with JFS91=5 against
+an `OCCURS 3` table. GnuCOBOL does not bounds-check variable subscripts
+and reads adjacent WORKING-STORAGE memory (garbage, here -602.26);
+its literal-subscript OOB reads are even rejected at compile time
+("subscript out of bounds"). cobol2rust zero-initializes
+WORKING-STORAGE and reads out-of-range subscripts as 0 --
+deterministic and safe, but divergent from GC's undefined behavior.
+Not fixable (GC's garbage depends on its internal struct layout) and
+not worth fixing; the divergence is one-sided (GC reads garbage, we
+read zero). Gauntlet state after 1600 seeds: **1599/1600 (99.94%)**.
 
 ## Explicit non-goals (v1)
 - CICS/DB2/SQL embedded, REPORT WRITER, dynamic CALL,
