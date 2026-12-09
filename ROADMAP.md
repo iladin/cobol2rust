@@ -3,11 +3,12 @@
 > Goal: a self-contained COBOL→Rust compiler (single Python file, no deps)
 > that compiles a useful subset of COBOL 85/2002 to native Rust binaries.
 
-## Current status: MILESTONES M0-M9 COMPLETE ✅
+## Current status: MILESTONES M0-M10 COMPLETE ✅
 
-Last verified: golden suite **30/30 green** (`python run_tests.py`); cobsmith
-fuzz suite **robustness 100/100** and **stdout match vs GnuCOBOL 100/100**
-over 100 random programs (`python fuzz_differential.py`); release
+Last verified: golden suite **31/31 green** (`python run_tests.py`);
+cobsmith fuzz suite **robustness 400/400** and **stdout match vs
+GnuCOBOL 400/400** over 400 random programs (`python fuzz_differential.py`);
+release
 zip `dist/cobol2rust-<ver>.zip` smoke-tested from a fresh extract,
 including evalfalse, testafter, thru, countstest, inspecttest, stringtest,
 sizetest (ON/NOT ON SIZE ERROR + MOVE truncation), filetest (FD/OPEN/
@@ -15,7 +16,9 @@ WRITE/READ/AT END/CLOSE roundtrip), extendtest (EXTEND append + GO TO
 inside AT END), rewritetest (I-O + REWRITE replace at idx-1), notendtest
 (NOT AT END clause), endparatest (READ ... AT END <paragraph-name>),
 tabletest (OCCURS 3/4, subscripting, SET/ADD/COMPUTE index arithmetic,
-INITIALIZE, bounds-safe out-of-range writes), edittest (PIC edit symbols
+INITIALIZE, bounds-safe out-of-range writes), divideremtest (DIVIDE
+GIVING/REMAINDER at GIVING scale, overflow-quotient case, aliased
+fields), edittest (PIC edit symbols
 Z , . $ * + - via runtime __edit_fmt), editmisc (B/+/$/**/trailing sign/
 zero-suppression edges), roundedtest (ROUNDED on COMPUTE + S9v9 signs),
 accepttest (ACCEPT FROM DATE), copytest (COPY expansion).
@@ -184,6 +187,29 @@ and `windows-latest` for every push/PR to `main`.
 - Result: differential stdout match vs GnuCOBOL went ~50% -> 94% ->
   **100/100** over the cobsmith fuzz gauntlet
 
+### M10 — 400-seed parity: DIVIDE...REMAINDER semantics (DONE ✅)
+- [x] Widened the differential gauntlet from 100 to **400** seeds:
+      4 tail mismatches found (seeds 241, 251, 262, 330) — all ONE
+      root cause
+- [x] Root cause: GnuCOBOL computes `DIVIDE ... GIVING q REMAINDER r`
+      as `r = dividend − divisor × Q′` where `Q′` is the quotient
+      truncated to the **GIVING field's decimal scale d** (before
+      overflow digit-truncation of the stored quotient) — equivalently
+      `(dividend·10^d mod divisor) / 10^d` — NOT the plain integer
+      remainder. Pinned by microtests: `2/3 GIVING 9(2)V9 REMAINDER
+      9(3)V99` -> R=0.20 (not 2); `50661/5 GIVING 9(2)V9` stores 32.2
+      but R=0.00 (remainder uses the pre-overflow quotient 10132.2);
+      aliased GIVING/REMAINDER field -> remainder store wins (0.01)
+- [x] Codegen emits the scale-aware remainder; integer GIVING (d=0)
+      keeps the exact old `a % b` path (verified identical semantics)
+- [x] New golden `divideremtest` (suite 31/31) locks the semantics;
+      output byte-identical vs GnuCOBOL 3.1.2 (modulo CRLF)
+- [x] Gotcha recorded: `RF` is a reserved word for GnuCOBOL's parser
+      (every line using it fails to compile); the golden test uses `RM`.
+      Our compiler accepts RF as a data name — noted, fuzzer never
+      emits it
+- Result: **400/400** differential match + robustness (was 396/400)
+
 ## Explicit non-goals (v1)
 - CICS/DB2/SQL embedded, REPORT WRITER, dynamic CALL,
   interprogram communication, ANSI-74 vs 85 dialect switching, threads.
@@ -218,8 +244,10 @@ architecture change; log blockers at the bottom instead of stopping.
 - rustc via GNU toolchain on this box: `rustup run
   stable-x86_64-pc-windows-gnu rustc ...` (no MSVC linker)
 - **Differential vs GnuCOBOL** (`fuzz_differential.py`): robustness
-  gauntlet 100/100 green; stdout matches GnuCOBOL on **100/100** random
+  gauntlet 400/400 green; stdout matches GnuCOBOL on **400/400** random
   cobsmith programs (was ~50% before M9; the former remaining gaps --
   string-field trailing-blank trimming, INSPECT REPLACING FIRST,
   edit-PIC overflow, ACCEPT date format -- plus large-magnitude float
-  truncation and IF/ELSE loop+paragraph exits are all closed, see M9)
+  truncation and IF/ELSE loop+paragraph exits are all closed, see M9;
+  the last 4 tail seeds -- DIVIDE...REMAINDER scale semantics --
+  closed in M10)

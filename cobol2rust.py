@@ -2154,16 +2154,29 @@ class CodeGen:
             if s.get("rounded"):
                 dv, t = self._apply_rounded(dv, t, git)
             lines = self.store(s["giving"], dv, "f64", git) + [f"pc = {ft};"]
-            # REMAINDER: remainder of the integer quotient (COBOL truncates
-            # toward zero; Rust's % and .trunc() match that sign convention).
+            # REMAINDER (GnuCOBOL semantics): the quotient is truncated to
+            # the GIVING field's decimal scale d, and the remainder is
+            # dividend - divisor * that quotient -- equivalently
+            # (dividend * 10^d mod divisor) / 10^d.  Verified against
+            # GnuCOBOL 3.1.2: 2/3 GIVING 9(2)V9 REMAINDER 9(3)V99 -> 0.20
+            # (not 2); 50661/5 GIVING 9(2)V9 -> 0.00 even though the
+            # stored quotient overflows to 32.2; 7/2 GIVING 9(5) -> 1.
+            # Rust's % truncates toward zero like COBOL and keeps the
+            # dividend's sign, matching GnuCOBOL's convention.
             rem = s.get("remainder")
             if rem is not None:
                 rt = self.item(rem)
-                if t == "f64":
-                    rv = f"({ac} - ({ac} / {bc}).trunc() * {bc})"
+                gdec = git.get("dec", 0) if git.get("type") == "f64" else 0
+                if gdec == 0:
+                    rv, rvt = f"({ac} % {bc})", t
                 else:
-                    rv = f"({ac} % {bc})"
-                lines += self.store(rem, rv, t, rt)
+                    p = 10 ** gdec
+                    if t == "i64":
+                        rv = f"(((({ac}) * {p}) % ({bc})) as f64 / {p}.0)"
+                    else:
+                        rv = f"((({ac}) * {p}.0) % ({bc}) / {p}.0)"
+                    rvt = "f64"
+                lines += self.store(rem, rv, rvt, rt)
             self.L(i, "DIVIDE ... GIVING", lines)
 
         elif k == "compute":
