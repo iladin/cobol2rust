@@ -232,9 +232,22 @@ def _parse_pic_under(p, signed, pic):
     if is_str:
         return {"kind": "str", "len": len(int_part) + len(dec_part),
                 "signed": signed, "indig": 0, "dec": 0}
+    # i64 codegen capacity: the store modulus 10^indig (int) or
+    # 10^(indig+dec) (float) is emitted as a Rust integer literal, which
+    # overflows i64 past 18 digits. Reject such PICs with a clear
+    # diagnostic instead of generating Rust that cannot compile.
     if dec_part:
+        total = len(int_part) + len(dec_part)
+        if total > 18:
+            raise CobolError(
+                f"PIC {pic!r}: {total} digits exceed the 18-digit capacity "
+                f"of the i64 codegen (field values could not be stored)")
         return {"kind": "float", "len": len(int_part) + len(dec_part),
                 "signed": signed, "indig": len(int_part), "dec": len(dec_part)}
+    if len(int_part) > 18:
+        raise CobolError(
+            f"PIC {pic!r}: {len(int_part)} digits exceed the 18-digit "
+            f"capacity of the i64 codegen (field values could not be stored)")
     return {"kind": "int", "len": len(int_part), "signed": signed,
             "indig": len(int_part), "dec": 0}
 

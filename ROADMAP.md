@@ -5,9 +5,11 @@
 
 ## Current status: MILESTONES M0-M10 COMPLETE ✅
 
-Last verified: golden suite **31/31 green** (`python run_tests.py`);
-cobsmith fuzz suite **robustness 400/400** and **stdout match vs
-GnuCOBOL 400/400** over 400 random programs (`python fuzz_differential.py`);
+Last verified: golden suite **32/32 green** (`python run_tests.py`);
+cobsmith fuzz suite **robustness 800/800** and **stdout match vs GnuCOBOL
+799/800** over 800 random programs (`python fuzz_differential.py` --
+seeds 1-400: 400/400; seeds 401-800: 399/400, the one gap being the
+documented division-boundary precision case, see M10);
 release
 zip `dist/cobol2rust-<ver>.zip` smoke-tested from a fresh extract,
 including evalfalse, testafter, thru, countstest, inspecttest, stringtest,
@@ -18,7 +20,8 @@ inside AT END), rewritetest (I-O + REWRITE replace at idx-1), notendtest
 tabletest (OCCURS 3/4, subscripting, SET/ADD/COMPUTE index arithmetic,
 INITIALIZE, bounds-safe out-of-range writes), divideremtest (DIVIDE
 GIVING/REMAINDER at GIVING scale, overflow-quotient case, aliased
-fields), edittest (PIC edit symbols
+fields), divprec (division-boundary f64-vs-decimal behavior locked as
+known divergence), edittest (PIC edit symbols
 Z , . $ * + - via runtime __edit_fmt), editmisc (B/+/$/**/trailing sign/
 zero-suppression edges), roundedtest (ROUNDED on COMPUTE + S9v9 signs),
 accepttest (ACCEPT FROM DATE), copytest (COPY expansion).
@@ -209,6 +212,30 @@ and `windows-latest` for every push/PR to `main`.
       Our compiler accepts RF as a data name — noted, fuzzer never
       emits it
 - Result: **400/400** differential match + robustness (was 396/400)
+- [x] Gauntlet widened to **800 seeds** (401-800 fresh): **399/400** --
+      one NUMERIC gap, seed 763, fully root-caused (below)
+
+### Known gap: division-boundary precision (seed 763, 1/800)
+GnuCOBOL evaluates COMPUTE/DIVIDE in truncated high-precision **decimal**
+arithmetic; cobol2rust evaluates in **f64**. When a non-terminating quotient
+is multiplied back out to an exact integer, GC's truncated decimal stays
+just below it (50/97 = 0.515463917525773195... so 50/97*485+555 =
+804.999999999999999575 -> stores 804) while f64 rounding lands ON the
+integer ((50/97)*485+555 = 805.0 -> stores 805). Microtest table
+(`examples/divprec.cbl`, locked as golden): GC 0/804/99/1 vs ours 1/805/
+100/2 for 1/3*3, 50/97*485+555, 100/7*7, 2/3*3; exactly-representable
+quotients (7/2*2) and plain truncations agree. Both readings are
+standard-conforming (division precision is implementation-defined). A
+full-parity fix needs scaled-decimal (i128) arithmetic through codegen --
+candidate **M11**; not attempted (0.125% of corpus, large blast radius).
+
+Also found while bisecting seed 763:
+- `RF` and `RD` are **reserved words for cobc's parser** (rejected as data
+  names); our compiler accepts them, and the fuzz corpus never emits such
+  names. Golden tests avoid both.
+- PICs with >18 total numeric digits exceeded the i64 codegen (store
+  modulus 10^19+ is not a valid i64 literal -> broken Rust). Now rejected
+  at compile time with a clear diagnostic (`_parse_pic_under`).
 
 ## Explicit non-goals (v1)
 - CICS/DB2/SQL embedded, REPORT WRITER, dynamic CALL,
