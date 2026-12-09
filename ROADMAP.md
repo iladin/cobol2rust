@@ -12,7 +12,8 @@ GnuCOBOL 1199/1200 (99.92%)** over 1200 random programs
 399/400; 801-1200: 400/400; the one gap being the documented
 division-boundary precision case, see M10);
 release
-zip `dist/cobol2rust-<ver>.zip` smoke-tested from a fresh extract,
+zip `dist/cobol2rust-0.2.0.zip` smoke-tested from a fresh extract (32/32
+with the GNU toolchain),
 including evalfalse, testafter, thru, countstest, inspecttest, stringtest,
 sizetest (ON/NOT ON SIZE ERROR + MOVE truncation), filetest (FD/OPEN/
 WRITE/READ/AT END/CLOSE roundtrip), extendtest (EXTEND append + GO TO
