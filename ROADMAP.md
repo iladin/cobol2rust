@@ -3,18 +3,18 @@
 > Goal: a self-contained COBOL→Rust compiler (single Python file, no deps)
 > that compiles a useful subset of COBOL 85/2002 to native Rust binaries.
 
-## Current status: MILESTONES M0-M10 COMPLETE ✅
+## Current status: MILESTONES M0-M10 COMPLETE + post-M10 group-item fix ✅
 
-Last verified: golden suite **32/32 green** (`python run_tests.py`);
+Last verified: golden suite **33/33 green** (`python run_tests.py`);
 cobsmith fuzz suite **robustness 1600/1600** and **stdout match vs
-GnuCOBOL 1599/1600 (99.94%)** over 1600 random programs
-(`python fuzz_differential.py` -- seeds 1-400: 400/400; 401-800:
-399/400; 801-1200: 400/400; 1201-1400: 200/200; 1401-1600:
-199/200 -- the two gaps being the M10 known divergences: seed 763
-division-boundary precision, seed 1567 out-of-bounds read);
+GnuCOBOL 1599/1600 (99.94%)** over 1600 random programs, re-verified
+after the group-item/FILLER fix (`python fuzz_differential.py` --
+seeds 1-400: 400/400; 401-800: 399/400; 801-1200: 400/400;
+1201-1600: 399/400 -- the two gaps being the M10 known divergences:
+seed 763 division-boundary precision, seed 1567 out-of-bounds read);
 release
-zip `dist/cobol2rust-0.2.0.zip` smoke-tested from a fresh extract (32/32
-with the GNU toolchain),
+zip `dist/cobol2rust-0.2.1.zip` smoke-tested from a fresh extract (33/33
+with the GNU toolchain; includes the group-item fix),
 including evalfalse, testafter, thru, countstest, inspecttest, stringtest,
 sizetest (ON/NOT ON SIZE ERROR + MOVE truncation), filetest (FD/OPEN/
 WRITE/READ/AT END/CLOSE roundtrip), extendtest (EXTEND append + GO TO
@@ -228,6 +228,52 @@ and `windows-latest` for every push/PR to `main`.
       1-400: 400/400, 401-800: 399/400, 801-1200: 400/400
       -> **1199/1200 overall (99.92%)**, robustness 1200/1200
 
+### Post-M10 fix (2026-12-11): group-item support + FILLER
+
+Reported issue: "cobol2rust will reject almost every real program --
+it refuses moving a whole group item, and it treats a second FILLER
+in a group as a duplicate name." Both reproduced verbatim and fixed:
+
+- **FILLER**: the parser registered each FILLER under its literal name
+  (`REC-FILLER`), so a second FILLER under the same parent hit the
+  duplicate-item check. FILLER is not a referenceable name in COBOL:
+  the parser now gives each FILLER a unique internal name
+  (`FILLER-001`, ...) and CodeGen keeps it out of the name tables --
+  FILLER references stay "unknown data item" errors, but every FILLER
+  gets storage, VALUE initialisation, and partakes in group MOVE /
+  DISPLAY / INITIALIZE like any other elementary field.
+- **Group items**: MOVE / DISPLAY / INITIALIZE accepted only
+  elementary operands (the generic `item()` accessor raised on every
+  group reference). Groups now have first-class handling:
+  - `MOVE group TO group` copies the elementary fields pairwise in
+    declaration order through the normal store conversion (`conv()`),
+    exact for same-layout groups (the common record-move case).
+    Physical byte-overlay of differently-shaped groups is not
+    modelled: a field-count mismatch is a loud compile error, never
+    silent truncation. Fixed-size OCCURS leaves inside a moved group
+    clone when size and type match; anything else is a loud error.
+  - `DISPLAY group` concatenates the elementary fields' images in
+    declaration order (GnuCOBOL shows the physical record image,
+    FILLER contents included). Groups containing OCCURS tables are a
+    loud error (no single display image).
+  - `INITIALIZE group` resets every elementary field (OCCURS leaves
+    re-vec'd), reusing the per-field INITIALIZE semantics.
+  - Parser: each item now records its ancestor chain (`parents`), and
+    77-level items are record-independent (never group members, never
+    name-prefixed by an enclosing group) -- previously a 77 declared
+    between group entries was silently adopted into the group's name
+    space.
+  - Still rejected (unchanged): group operands in arithmetic, STRING,
+    UNSTRING, INSPECT, SET and other value contexts -- a group has no
+    single value there, matching COBOL validity rules.
+
+Verification: `examples/grouptest.cbl` (group MOVE with mixed
+elementary fields, DISPLAY of a whole group, INITIALIZE of a group,
+multiple FILLERs) produces **byte-identical stdout to GnuCOBOL
+3.1.2**; golden suite 33/33; full 1600-seed differential gauntlet
+re-run post-fix: robustness 1600/1600, stdout 1599/1600 -- the same
+two known M10 divergences (763, 1567), no new gaps.
+
 ### Known gap: division-boundary precision (seed 763; 1/1200 overall)
 GnuCOBOL evaluates COMPUTE/DIVIDE in truncated high-precision **decimal**
 arithmetic; cobol2rust evaluates in **f64**. When a non-terminating quotient
@@ -341,6 +387,10 @@ architecture change; log blockers at the bottom instead of stopping.
   capacity GnuCOBOL-style (see M6 bullets below)
 - rustc via GNU toolchain on this box: `rustup run
   stable-x86_64-pc-windows-gnu rustc ...` (no MSVC linker)
+- Group operands are still rejected in arithmetic, STRING, UNSTRING,
+  INSPECT and SET (a group has no single value there); REDEFINES is
+  unsupported; differently-shaped group MOVEs are a loud error rather
+  than GnuCOBOL's physical byte-overlay (see post-M10 fix)
 - **Differential vs GnuCOBOL** (`fuzz_differential.py`): robustness
   gauntlet 400/400 green; stdout matches GnuCOBOL on **400/400** random
   cobsmith programs (was ~50% before M9; the former remaining gaps --

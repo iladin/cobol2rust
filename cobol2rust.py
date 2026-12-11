@@ -40,7 +40,7 @@ import re
 import subprocess
 import sys
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 
 class CobolError(Exception):
@@ -272,6 +272,7 @@ class Parser:
         self.files = {}          # FD registry: NAME -> {name, path, rec}
         self._pending_fd = None  # FD awaiting its record entry
         self.program = None
+        self._filler_seq = 0     # unique internal names for FILLER items
 
     # -- token helpers -----------------------------------------------------
     def peek(self, k=0):
@@ -428,15 +429,31 @@ class Parser:
             raise CobolError(f"line {t[2]}: expected record level, found {t[1]!r}")
         name = self.ident()
 
+        # FILLER is not a referenceable name, and several FILLERs may
+        # share one parent (COBOL). Give each a unique internal name and
+        # mark it so CodeGen keeps it out of the name tables -- it still
+        # gets storage and takes part in group MOVE / DISPLAY / INITIALIZE
+        # like any other elementary field.
+        is_filler = name.upper() == "FILLER"
+        if is_filler:
+            self._filler_seq += 1
+            name = "FILLER-%03d" % self._filler_seq
+
         # pop group prefixes at or below this level
         while prefix_stack and prefix_stack[-1][0] >= level:
             prefix_stack.pop()
-        full = "-".join([p[1] for p in prefix_stack] + [name]) if prefix_stack else name
-        if level != 77:
-            prefix_stack.append((level, name))
+        # 77-level items are record-independent: never group members, even
+        # when they appear between group entries.
+        if level == 77:
+            full, parents = name, []
+        else:
+            full = (prefix_stack[-1][1] + "-" + name) if prefix_stack else name
+            parents = [p[1] for p in prefix_stack]
+            prefix_stack.append((level, full))
 
         item = {"name": full, "short": name, "level": level,
-                "field": field_name(full), "pic": None, "value": None}
+                "field": field_name(full), "pic": None, "value": None,
+                "parents": parents, "filler": is_filler}
 
         # optional PIC
         pic = None
@@ -1625,12 +1642,16 @@ class CodeGen:
         self.p = parser
         self.items_by_name = {}
         for it in parser.items:
+            if it.get("filler"):
+                continue          # FILLER is not referenceable (COBOL)
             if it["name"] in self.items_by_name:
                 raise CobolError(f"duplicate data item {it['name']}")
             self.items_by_name[it["name"]] = it
         # unqualified-name fallback (real COBOL allows unique short names)
         self.short_names = {}
         for it in parser.items:
+            if it.get("filler"):
+                continue
             self.short_names.setdefault(it.get("short", it["name"]), []).append(it)
         self.para_label = {}
         for p in parser.paragraphs:
@@ -1642,7 +1663,7 @@ class CodeGen:
         self._nid = 0
 
     # -- helpers -----------------------------------------------------------
-    def item(self, ref):
+    def item(self, ref, allow_group=False):
         if ref["k"] not in ("var", "sub"):
             raise CobolError("expected a data name here")
         it = self.items_by_name.get(ref["name"])
@@ -1652,9 +1673,78 @@ class CodeGen:
             near = self._suggest(ref["name"])
             raise CobolError(f"line {ref.get('line','?')}: unknown data item "
                              f"{ref['name']}{near}")
-        if it["type"] == "group":
-            raise CobolError(f"{ref['name']} is a group item; move a field instead")
+        if it["type"] == "group" and not allow_group:
+            raise CobolError(
+                f"{ref['name']} is a group item; it has no single value -- "
+                "reference an elementary field (MOVE, DISPLAY and "
+                "INITIALIZE accept whole groups)")
         return it
+
+    def _group_of(self, ref):
+        """Return the group item a data reference names, else None."""
+        if ref.get("k") not in ("var", "sub"):
+            return None
+        it = self.items_by_name.get(ref["name"])
+        if it is None:
+            it = self._resolve_short(ref)
+        if it is not None and it["type"] == "group":
+            return it
+        return None
+
+    def leaves_of(self, g):
+        """Elementary items of group g, in declaration order."""
+        return [it for it in self.p.items
+                if it["type"] != "group" and g["name"] in it.get("parents", ())]
+
+    def _group_copy(self, sg, dg):
+        """MOVE group TO group: copy the elementary fields pairwise, in
+        declaration order, through the normal store conversion. Groups are
+        flattened typed fields in cobol2rust, so this is exact for
+        same-layout groups (the common record-move case); physical
+        byte-overlay of differently-shaped groups is not modeled -- a
+        field-count mismatch is a loud error, never silent truncation."""
+        sl = self.leaves_of(sg)
+        dl = self.leaves_of(dg)
+        if len(sl) != len(dl):
+            raise CobolError(
+                f"MOVE {sg['name']} TO {dg['name']}: the groups have "
+                f"{len(sl)} and {len(dl)} elementary fields; cobol2rust "
+                "copies groups field-by-field, so both sides must match")
+        lines = []
+        for s_it, d_it in zip(sl, dl):
+            if s_it.get("occurs") or d_it.get("occurs"):
+                if (s_it.get("occurs") == d_it.get("occurs")
+                        and s_it["type"] == d_it["type"]):
+                    lines.append(f"ctx.{d_it['field']} = "
+                                 f"ctx.{s_it['field']}.clone();")
+                else:
+                    raise CobolError(
+                        f"MOVE {sg['name']} TO {dg['name']}: OCCURS fields "
+                        "inside a moved group must match in size and type")
+                continue
+            lines.append(f"ctx.{d_it['field']} = "
+                         f"{self.conv('ctx.' + s_it['field'], s_it['type'], d_it)};")
+        return lines
+
+    def _init_one(self, dit, d):
+        """Assignment line(s) resetting one elementary field to its initial
+        value (INITIALIZE semantics). `d` is the original reference, used
+        only for subscripted OCCURS fields."""
+        if dit.get("occurs"):
+            if dit["type"] == "str":
+                dflt = f'pad_str("", {dit["len"]})'
+            elif dit["type"] == "f64":
+                dflt = "0.0"
+            else:
+                dflt = "0"
+            if d is not None and d.get("k") == "sub":
+                return self.store(d, dflt, dit["type"], dit)
+            return [f"ctx.{dit['field']} = vec![{dflt}; {dit['occurs']}];"]
+        if dit["type"] == "str":
+            return [f"ctx.{dit['field']} = pad_str(\"\", {dit['len']});"]
+        if dit["type"] == "f64":
+            return [f"ctx.{dit['field']} = 0.0;"]
+        return [f"ctx.{dit['field']} = 0;"]
 
     def _resolve_short(self, ref):
         """Resolve an unqualified data name (last segment of a qualified name)."""
@@ -2096,11 +2186,30 @@ class CodeGen:
         k = s["k"]
         i = s["id"]
         if k == "move":
-            srcs = [self.expr(x) for x in s["srcs"]]
             lines = []
+            single = len(s["srcs"]) == 1
             for j, d in enumerate(s["dests"]):
-                dit = self.item(d)
-                sc, st = srcs[0] if len(srcs) == 1 else srcs[j]
+                dit = self.item(d, allow_group=True)
+                if dit["type"] == "group":
+                    # MOVE group TO group: pairwise elementary copy
+                    if not single:
+                        raise CobolError(
+                            "MOVE: a group destination requires exactly "
+                            "one source")
+                    sg = self._group_of(s["srcs"][0])
+                    if sg is None:
+                        raise CobolError(
+                            f"MOVE to {dit['name']}: a group item can only "
+                            "receive another group (MOVE group TO group)")
+                    lines.extend(self._group_copy(sg, dit))
+                    continue
+                src = s["srcs"][0] if single else s["srcs"][j]
+                sg = self._group_of(src)
+                if sg is not None:
+                    raise CobolError(
+                        f"MOVE {sg['name']}: a group item has no single "
+                        "value; MOVE group TO group only")
+                sc, st = self.expr(src)
                 lines.extend(self.store(d, sc, st, dit))
             lines.append(f"pc = {ft};")
             self.L(i, "MOVE ... TO ...", lines)
@@ -2295,14 +2404,31 @@ class CodeGen:
             self.L(i, "ACCEPT FROM DATE", lines)
 
         elif k == "display":
-            fmt, args = [], []
+            # A group operand expands to its elementary fields: DISPLAY of
+            # a group concatenates the fields' images in declaration order
+            # (GnuCOBOL shows the physical record image).
+            ops = []
             for it in s["items"]:
-                code, t = self.expr(it)
-                pic = {}
-                ed = None
-                if it["k"] in ("var", "sub"):
-                    pic = self.item(it).get("picinfo") or {}
-                    ed = pic.get("edit")
+                g = self._group_of(it)
+                if g is None:
+                    code, t = self.expr(it)
+                    pic = {}
+                    dec = 0
+                    if it["k"] in ("var", "sub"):
+                        pic = self.item(it).get("picinfo") or {}
+                        dec = self.item(it)["dec"]
+                    ops.append((code, t, pic, dec))
+                    continue
+                for lf in self.leaves_of(g):
+                    if lf.get("occurs"):
+                        raise CobolError(
+                            f"DISPLAY {g['name']}: the group contains OCCURS "
+                            "tables, which have no single display image")
+                    ops.append((f"ctx.{lf['field']}", lf["type"],
+                                lf.get("picinfo") or {}, lf.get("dec", 0)))
+            fmt, args = [], []
+            for code, t, pic, dec in ops:
+                ed = pic.get("edit")
                 if t == "str":
                     fmt.append("{}")
                     # GnuCOBOL displays X fields at full width (trailing
@@ -2323,8 +2449,6 @@ class CodeGen:
                     fmt.append("{}")
                     args.append(code)
                 else:
-                    dec = (self.item(it)["dec"] if it["k"] in ("var", "sub")
-                           else it.get("dec", 0))
                     if pic.get("kind") == "float" and dec > 0:
                         # integer part zero-padded to PIC width, fixed decimals
                         w = pic.get("indig", 0) + dec + 1 + (1 if pic.get("signed") else 0)
@@ -2601,26 +2725,13 @@ class CodeGen:
         elif k == "initialize":
             lines = []
             for d in s["dests"]:
-                dit = self.item(d)
-                if dit.get("occurs"):
-                    if dit["type"] == "str":
-                        dflt = f'pad_str("", {dit["len"]})'
-                    elif dit["type"] == "f64":
-                        dflt = "0.0"
-                    else:
-                        dflt = "0"
-                    if d.get("k") == "sub":
-                        lines.extend(self.store(d, dflt, dit["type"], dit))
-                    else:
-                        lines.append(f"ctx.{dit['field']} = "
-                                     f"vec![{dflt}; {dit['occurs']}];")
+                dit = self.item(d, allow_group=True)
+                if dit["type"] == "group":
+                    # INITIALIZE of a group resets every elementary field
+                    for lf in self.leaves_of(dit):
+                        lines.extend(self._init_one(lf, None))
                     continue
-                if dit["type"] == "str":
-                    lines.append(f"ctx.{dit['field']} = pad_str(\"\", {dit['len']});")
-                elif dit["type"] == "f64":
-                    lines.append(f"ctx.{dit['field']} = 0.0;")
-                else:
-                    lines.append(f"ctx.{dit['field']} = 0;")
+                lines.extend(self._init_one(dit, d))
             lines.append(f"pc = {ft};")
             self.L(i, "INITIALIZE", lines)
 

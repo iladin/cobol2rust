@@ -17,7 +17,7 @@ CI: `.github/workflows/ci.yml` runs `run_tests.py` on ubuntu + windows.
 
 ## Ground rules
 
-1. **Never break the golden suite** (29 examples). Before any change run:
+1. **Never break the golden suite** (33 examples). Before any change run:
    ```bash
    python run_tests.py
    ```
