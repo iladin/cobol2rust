@@ -279,6 +279,7 @@ class Parser:
         self.program = None
         self._filler_seq = 0     # unique internal names for FILLER items
         self.conds = {}          # level-88 condition names: NAME -> [cond]
+        self._last_fd = None     # FD whose record entry was just read
 
     # -- token helpers -----------------------------------------------------
     def peek(self, k=0):
@@ -398,8 +399,10 @@ class Parser:
                 self.next()
                 self.expect_word("SECTION")
                 self.expect_dot()
+                self._last_fd = None
                 continue
             if t[0] == "word" and t[1].upper() == "FD":
+                self._last_fd = None
                 self._parse_fd()
                 continue
             self.parse_data_entry(prefix_stack)
@@ -435,6 +438,11 @@ class Parser:
             raise CobolError(f"line {t[2]}: expected record level, found {t[1]!r}")
         if level == 88:
             return self._parse_88(t[2])
+        if level == 1 and self._pending_fd is None and self._last_fd:
+            raise CobolError(
+                f"line {t[2]}: FD {self._last_fd} has more than one record "
+                "description; record areas that share storage are not "
+                "supported yet (audit F20)")
         name = self.ident()
 
         # FILLER is not a referenceable name, and several FILLERs may
@@ -492,6 +500,20 @@ class Parser:
             while not self.at_dot() and self.peek()[0] != "eof":
                 if self.at_word("PIC"):
                     break
+                if self.at_word("VALUE") or self.at_word("VALUES"):
+                    # group VALUE: a figurative constant fills every
+                    # elementary field that has no VALUE of its own
+                    vl = self.next()[2]
+                    self.eat_word("IS")
+                    v = self.parse_item()
+                    if not v.get("fig"):
+                        raise CobolError(
+                            f"line {vl}: VALUE on group {name} with a "
+                            "literal is not supported yet (only figurative "
+                            "constants: SPACES, ZEROS, ALL \"x\", ...; "
+                            "audit D19)")
+                    item["value"] = v
+                    continue
                 if self.at_word("OCCURS"):
                     raise CobolError(
                         f"line {self.peek()[2]}: OCCURS on a group item is "
@@ -585,6 +607,7 @@ class Parser:
                     fd["path"] = fd["name"].lower() + ".dat"
             self.files[fd["name"]] = fd
             self._pending_fd = None
+            self._last_fd = fd["name"]
 
     def _parse_88(self, line):
         """88 cond-name VALUE[S] [IS|ARE] lit [THRU lit] [, lit ...]
@@ -747,7 +770,7 @@ class Parser:
             w = t[1].upper()
             if w in ("ZERO", "ZEROS", "ZEROES"):
                 self.next()
-                return {"k": "num", "v": 0, "dec": 0}
+                return {"k": "num", "v": 0, "dec": 0, "fig": True}
             if w in ("HIGH-VALUE", "HIGH-VALUES"):
                 self.next()
                 return {"k": "str", "v": "\xff", "dec": 0, "fig": True}
@@ -760,6 +783,11 @@ class Parser:
             if w in ("QUOTE", "QUOTES"):
                 self.next()
                 return {"k": "str", "v": '"', "dec": 0, "fig": True}
+            if w == "ALL" and self.peek(1)[0] == "word" and \
+                    self.peek(1)[1].upper() in _FIGURATIVES | {"QUOTE",
+                                                              "QUOTES"}:
+                self.next()                    # ALL SPACES == SPACES
+                return self.parse_item()
             if w == "ALL" and self.peek(1)[0] == "str":
                 # ALL "lit": the literal repeated to fill the other operand
                 self.next()
@@ -2120,14 +2148,53 @@ class CodeGen:
                 l = self._fill_fig(l, self.item(r))
             lc, lt = self.expr(l)
             rc, rt = self.expr(r)
+            # numeric item vs alphanumeric: compare as alphanumeric
+            if lt == "str" and rt in ("i64", "f64"):
+                rc, rt = self._cmp_alnum(r, rc, rt)
+            elif rt == "str" and lt in ("i64", "f64"):
+                lc, lt = self._cmp_alnum(l, lc, lt)
             return self.cmp_code(lc, lt, cl["op"], rc, rt)
         return self.truthy(cl)
+
+    def _alnum_image(self, node):
+        """Rust code for a numeric item's value seen as alphanumeric (MOVE
+        to PIC X, comparison with PIC X): its unsigned digits, zero-padded
+        to the PIC's digit count, no sign or point -- as GnuCOBOL does.
+        Returns None when node is not a plain numeric data item."""
+        if node.get("k") not in ("var", "sub"):
+            return None
+        it = self.item(node)
+        pic = it.get("picinfo") or {}
+        if it["type"] not in ("i64", "f64") or pic.get("edit") \
+                or pic.get("kind") not in ("int", "float"):
+            return None
+        if it["type"] != "i64" or pic.get("dec", 0):
+            # cobc: "invalid MOVE statement"; the standard forbids it
+            raise CobolError(
+                f"line {node.get('line', '?')}: {it['name']} is a "
+                "non-integer numeric item; it cannot be used as an "
+                "alphanumeric value")
+        code, _t = self.expr(node)
+        w = pic.get("indig", 0)
+        return f"format!(\"{{:0{w}}}\", (({code}) as i64).unsigned_abs())"
+
+    def _cmp_alnum(self, node, code, t):
+        img = self._alnum_image(node)
+        if img is not None:
+            return img, "str"
+        if node.get("k") == "num" and t == "i64":
+            return self.rust_str(str(abs(node["v"]))), "str"
+        raise CobolError(f"line {node.get('line', '?')}: comparing this "
+                         "numeric operand with an alphanumeric one is not "
+                         "supported yet (audit K07)")
 
     def _fill_fig(self, node, it):
         """SPACES / HIGH-VALUES / LOW-VALUES / QUOTES / ALL "lit" repeat to
         fill an alphanumeric item (a bare literal would be space-padded)."""
         if not node.get("fig") or it.get("type") != "str" or not it["len"]:
             return node
+        if node["k"] == "num":                 # ZERO into PIC X: "000"
+            return {"k": "str", "v": "0" * it["len"], "dec": 0}
         v = node["v"]
         n = it["len"]
         return dict(node, v=(v * (n // len(v) + 1))[:n])
@@ -2215,9 +2282,11 @@ class CodeGen:
             if st == "str":
                 # borrow: fields are String, pad_str wants &str (fuzz E0308)
                 return f"pad_str(&({code}), {dest['len']})"
+            # a numeric literal moved to PIC X is left-justified and
+            # space-padded like any alphanumeric value
             if st == "i64":
-                return f"({code}.to_string())"
-            return f"fmt_f64({code}, {dest['dec']})"
+                return f"pad_str(&({code}).to_string(), {dest['len']})"
+            return f"pad_str(&fmt_f64({code}, {dest['dec']}), {dest['len']})"
         pic = dest.get("picinfo") or {}
         # GnuCOBOL truncates edit PICs at store time too (MOVE 12345.67 TO
         # PIC ZZZZ.99 stores 2345.67), and parse_pic now derives indig/dec
@@ -2467,7 +2536,12 @@ class CodeGen:
                     raise CobolError(
                         f"MOVE {sg['name']}: a group item has no single "
                         "value; MOVE group TO group only")
-                sc, st = self.expr(self._fill_fig(src, dit))
+                img = self._alnum_image(src) if dit["type"] == "str" \
+                    else None
+                if img is not None:
+                    sc, st = img, "str"
+                else:
+                    sc, st = self.expr(self._fill_fig(src, dit))
                 lines.extend(self.store(d, sc, st, dit))
             lines.append(f"pc = {ft};")
             self.L(i, "MOVE ... TO ...", lines)
@@ -3107,8 +3181,26 @@ class CodeGen:
             if n:
                 t = f"Vec<{t}>"
             fields.append(f"    {it['field']}: {t},")
-            if it["value"] is not None:
-                vc, vt = self.expr(it["value"])
+            val = it["value"]
+            # nearest enclosing group VALUE (figurative) applies
+            gval = next((self.items_by_name[g]["value"]
+                         for g in reversed(it.get("parents", []))
+                         if g in self.items_by_name
+                         and self.items_by_name[g].get("value") is not None),
+                        None)
+            if gval is not None and val is not None:
+                raise CobolError(
+                    f"{it['name']} has a VALUE inside a group that has one "
+                    "too; give the VALUE at one level only")
+            if val is None:
+                val = gval
+            if val is not None:
+                if val.get("fig") and it["type"] != "str" \
+                        and val["k"] == "str":
+                    raise CobolError(
+                        f"VALUE {val['v']!r} on numeric item {it['name']} "
+                        "(via its group) is not supported")
+                vc, vt = self.expr(self._fill_fig(val, it))
                 dflt = self.conv(vc, vt, it)
             elif it["type"] == "i64":
                 dflt = "0"
