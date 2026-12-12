@@ -3,7 +3,12 @@
 > Goal: a self-contained COBOL→Rust compiler (single Python file, no deps)
 > that compiles a useful subset of COBOL 85/2002 to native Rust binaries.
 
-## Current status: MILESTONES M0-M10 COMPLETE + post-M10 group-item fix ✅
+## Current status: MILESTONES M0-M10 COMPLETE + post-M10 group-item fix + M12 audit follow-up ✅
+
+M12 (2026-12-12, issue #1): golden suite **38/38 green**; audit probes
+(`python tools/audit_check.py`, see docs/AUDIT.md) all match GnuCOBOL
+3.1.2 or stop with an error, except the known A11 division gap below;
+fuzz gauntlet seeds 1-800 match GnuCOBOL 800/800.
 
 Last verified: golden suite **33/33 green** (`python run_tests.py`);
 cobsmith fuzz suite **robustness 1600/1600** and **stdout match vs
@@ -273,6 +278,23 @@ multiple FILLERs) produces **byte-identical stdout to GnuCOBOL
 3.1.2**; golden suite 33/33; full 1600-seed differential gauntlet
 re-run post-fix: robustness 1600/1600, stdout 1599/1600 -- the same
 two known M10 divergences (763, 1567), no new gaps.
+
+### M12 — Audit follow-up, issue #1 (DONE ✅)
+- [x] PROCEDURE DIVISION SECTIONs; PERFORM / GO TO / THRU take section names
+- [x] PERFORM-range semantics: a PERFORM pushes (return, end of the range's
+      last paragraph) and only that paragraph end returns. Replaces the THRU
+      call chain, which re-ran paragraphs after a GO TO inside the range
+- [x] Out-of-line PERFORM range UNTIL / VARYING / n TIMES / var TIMES
+- [x] EXIT SECTION, EXIT PARAGRAPH, bare EXIT (no-op), EXIT PROGRAM (no-op in
+      a main program; it was STOP RUN), GOBACK
+- [x] Level 88: values, lists, THRU, WHEN SET TO FALSE, subscripted;
+      condition-name tests; SET TO TRUE / FALSE; SET UP / DOWN BY
+- [x] Figurative constants HIGH-VALUE, LOW-VALUE, QUOTE(S), ALL "x" fill
+      the item they meet; group VALUE with a figurative constant
+- [x] Fixed silently wrong: numeric to PIC X MOVEs, numeric vs PIC X
+      comparisons, INSPECT LEADING, a second 01 record under an FD (now an
+      error), USAGE INDEX / BINARY-x without PIC (now an error)
+- [x] `tests/audit/` probes + `tools/audit_check.py` (differential vs cobc)
 
 ### Known gap: division-boundary precision (seed 763; 1/1200 overall)
 GnuCOBOL evaluates COMPUTE/DIVIDE in truncated high-precision **decimal**

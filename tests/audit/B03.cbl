@@ -8,5 +8,5 @@
            MOVE 3 TO E(1). MOVE 1 TO E(2).
            MOVE 4 TO E(3). MOVE 2 TO E(4).
            SORT E ASCENDING.
-           DISPLAY T.
+           DISPLAY E(1) E(2) E(3) E(4).
            STOP RUN.

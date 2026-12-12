@@ -8,5 +8,5 @@
        PROCEDURE DIVISION.
            MOVE "A" TO E(1).
            MOVE "B" TO E(2).
-           DISPLAY T.
+           DISPLAY E(1) E(2).
            STOP RUN.

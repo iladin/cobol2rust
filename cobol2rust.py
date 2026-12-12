@@ -518,6 +518,25 @@ class Parser:
                     raise CobolError(
                         f"line {self.peek()[2]}: OCCURS on a group item is "
                         "not supported yet")
+                u = self.peek()
+                if u[0] == "word" and (
+                        u[1].upper() in ("USAGE", "INDEX", "POINTER",
+                                         "BINARY", "COMP", "COMPUTATIONAL",
+                                         "COMP-1", "COMP-2", "COMP-4",
+                                         "COMP-5", "COMP-X", "NATIVE")
+                        or u[1].upper().startswith("BINARY-")
+                        or u[1].upper().endswith("-POINTER")):
+                    # an elementary item without PIC (USAGE INDEX,
+                    # BINARY-LONG, POINTER, ...) -- it used to be taken
+                    # for an empty group
+                    if u[1].upper() == "USAGE":
+                        self.next()
+                        self.eat_word("IS")
+                        u = self.peek()
+                    raise CobolError(
+                        f"line {u[2]}: {name}: USAGE {u[1].upper()} without "
+                        "PIC is not supported yet (audit N09 native binary, "
+                        "N11 USAGE INDEX, N12 pointers)")
                 self.next()
 
         # Clause tail: USAGE (with or without the keyword) and VALUE may
@@ -1813,15 +1832,16 @@ class Parser:
 
     # -- INSPECT -------------------------------------------------------------
     def _inspect_scope(self):
-        """ALL / FIRST / LEADING [FIRST] / TRAILING [LAST] -> all|first|last."""
+        """ALL / FIRST / LEADING / TRAILING -> all|first|leading|trailing.
+
+        LEADING is every consecutive occurrence at the start, not just the
+        first one (it used to be read as FIRST)."""
         if self.at_word("LEADING"):
             self.next()
-            self.eat_word("FIRST")
-            return "first"
+            return "leading"
         if self.at_word("TRAILING"):
             self.next()
-            self.eat_word("LAST")
-            return "last"
+            return "trailing"
         if self.eat_word("FIRST"):
             return "first"
         self.eat_word("ALL")
@@ -2155,6 +2175,14 @@ class CodeGen:
                 lc, lt = self._cmp_alnum(l, lc, lt)
             return self.cmp_code(lc, lt, cl["op"], rc, rt)
         return self.truthy(cl)
+
+    def _run_count(self, s, p, leading):
+        """Rust block: how many consecutive copies of p start (or end) s."""
+        test = "starts_with" if leading else "ends_with"
+        rest = "&%s[__k..]" % s if leading else "&%s[..%s.len() - __k]" % (s, s)
+        return ("{ let mut __c = 0usize; let mut __k = 0usize; "
+                "if !%s.is_empty() { while (%s).%s(%s) { __c += 1; "
+                "__k += %s.len(); } } __c }" % (p, rest, test, p, p))
 
     def _alnum_image(self, node):
         """Rust code for a numeric item's value seen as alphanumeric (MOVE
@@ -2999,8 +3027,22 @@ class CodeGen:
                             "ctx.%s = ctx.%s.replace(__p, __r); }" % (p, r,
                                                            tit["field"],
                                                            tit["field"]))
+                    elif cl["scope"] in ("leading", "trailing"):
+                        lead = cl["scope"] == "leading"
+                        lines.append(
+                            "{ let __p = %s; let __r = %s; "
+                            "let __s = ctx.%s.clone(); let __n = %s; "
+                            "let __k = __n * __p.len(); "
+                            "ctx.%s = %s; }" % (
+                                p, r, tit["field"],
+                                self._run_count("__s", "__p", lead),
+                                tit["field"],
+                                "format!(\"{}{}\", __r.repeat(__n), "
+                                "&__s[__k..])" if lead else
+                                "format!(\"{}{}\", &__s[..__s.len() - __k], "
+                                "__r.repeat(__n))"))
                     else:
-                        fn = "find" if cl["scope"] == "first" else "rfind"
+                        fn = "find"
                         lines.append(
                             "{ let __p = %s; let __r = %s; "
                             "let __s = ctx.%s.clone(); "
@@ -3014,12 +3056,13 @@ class CodeGen:
                     if cl["scope"] == "all":
                         cnt = "ctx.%s.matches(&(%s)).count() as i64" % (
                             tit["field"], p)
-                    elif cl["scope"] == "first":
-                        cnt = "i64::from(ctx.%s.starts_with(&(%s)))" % (
-                            tit["field"], p)
+                    elif cl["scope"] in ("leading", "trailing"):
+                        cnt = "({ let __s = &ctx.%s; let __p = %s; %s } " \
+                              "as i64)" % (tit["field"], p, self._run_count(
+                                  "__s", "__p", cl["scope"] == "leading"))
                     else:
-                        cnt = "i64::from(ctx.%s.ends_with(&(%s)))" % (
-                            tit["field"], p)
+                        raise CobolError("INSPECT TALLYING FOR FIRST is not "
+                                         "COBOL; use ALL or LEADING")
                     # If the TALLYING counter is a float field, promote the
                     # i64 count to f64 so the addition never mixes types
                     # (E0277: cannot add i64 to f64).
