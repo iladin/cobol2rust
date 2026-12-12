@@ -8,7 +8,8 @@
 M12 (2026-12-12, issue #1): golden suite **38/38 green**; audit probes
 (`python tools/audit_check.py`, see docs/AUDIT.md) all match GnuCOBOL
 3.1.2 or stop with an error, except the known A11 division gap below;
-fuzz gauntlet seeds 1-800 match GnuCOBOL 800/800.
+fuzz gauntlet seeds 1-800: robustness 800/800, stdout 799/800 (seed 763,
+the known division gap below).
 
 Last verified: golden suite **33/33 green** (`python run_tests.py`);
 cobsmith fuzz suite **robustness 1600/1600** and **stdout match vs

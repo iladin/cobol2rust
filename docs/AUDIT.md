@@ -80,8 +80,8 @@ Every probe that runs matches GnuCOBOL, apart from A11. Eight cells were
 silently wrong or did not compile before this branch (C07 THRU with GO TO,
 C18 bare EXIT, C20 EXIT PROGRAM, D19, M02, K07, T07/T08 LEADING, F20); each
 now matches or stops with an error. The differential
-fuzz gauntlet (cobsmith seeds 1-800) matches GnuCOBOL on every seed after
-these changes.
+fuzz gauntlet (cobsmith seeds 1-800) matches GnuCOBOL on 799 of 800 seeds
+after these changes; seed 763 is the known division gap, as before.
 
 ## The issue's other actions
 
