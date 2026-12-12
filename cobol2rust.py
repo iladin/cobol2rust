@@ -77,6 +77,7 @@ STMT_KEYWORDS = {
     "WHEN", "OTHER", "ALSO", "THAN", "GREATER", "LESS", "EQUAL",
     "EQUALS", "EQUAL-TO", "ABOVE", "BELOW",
     "OUTPUT", "I-O", "EXTEND", "RESET", "REWRITE", "VALIDATE",
+    "GOBACK",
 }
 
 TOKRE = re.compile(r"""
@@ -372,7 +373,7 @@ class Parser:
         self.expect_dot()
         self.parse_procedure_division()
         if not self.paragraphs:
-            self.paragraphs.append({"name": None, "body": []})
+            self.paragraphs.append({"name": None, "body": [], "sec": None})
         return self
 
     # -- DATA DIVISION ------------------------------------------------------
@@ -758,18 +759,38 @@ class Parser:
 
     # -- PROCEDURE DIVISION --------------------------------------------------
     def parse_procedure_division(self):
-        cur = {"name": None, "body": []}
+        cur = {"name": None, "body": [], "sec": None}
+        sec = None
         while True:
             t = self.peek()
             if t[0] == "eof":
                 break
+            # section header: NAME SECTION [priority].  A section is a
+            # procedure range: its own leading statements plus every
+            # paragraph up to the next section header.
+            if t[0] == "word" and self.peek(1)[0] == "word" \
+                    and self.peek(1)[1].upper() == "SECTION" \
+                    and t[1].upper() not in STMT_KEYWORDS:
+                if t[1].upper() == "DECLARATIVES":
+                    raise CobolError(f"line {t[2]}: DECLARATIVES are not "
+                                     "supported (audit P06)")
+                name = self.next()[1].upper()
+                self.next()                      # SECTION
+                if self.peek()[0] == "num":
+                    self.next()                  # segment priority: ignored
+                self.expect_dot()
+                self.paragraphs.append(cur)
+                sec = name
+                cur = {"name": name, "body": [], "sec": sec,
+                       "section": True}
+                continue
             # paragraph header: NAME.
             if t[0] == "word" and self.peek(1)[0] == "op" and self.peek(1)[1] == "." \
                     and t[1].upper() not in STMT_KEYWORDS:
                 name = self.next()[1].upper()
                 self.next()  # the dot
                 self.paragraphs.append(cur)
-                cur = {"name": name, "body": []}
+                cur = {"name": name, "body": [], "sec": sec}
                 continue
             stmt, closed = self.parse_stmt()
             cur["body"].append(stmt)
@@ -796,12 +817,12 @@ class Parser:
                 continue
             if closed:
                 self.paragraphs.append(cur)
-                cur = {"name": None, "body": []}
+                cur = {"name": None, "body": [], "sec": sec}
                 continue
             if self.at_dot():
                 self.next()
                 self.paragraphs.append(cur)
-                cur = {"name": None, "body": []}
+                cur = {"name": None, "body": [], "sec": sec}
                 continue
             # otherwise: statement had no trailing period; keep parsing
         self.paragraphs.append(cur)
@@ -1260,56 +1281,93 @@ class Parser:
                 "else": else_body, "closed": closed}
 
     # PERFORM
+    #
+    # Inline forms (UNTIL / VARYING / n TIMES ... END-PERFORM) carry their own
+    # body. Out-of-line forms name a procedure range -- a paragraph, a
+    # SECTION, or "A THRU B" -- and are desugared at parse time into the
+    # same loop nodes with a one-statement body: a perform_call of the range.
+    # So "PERFORM A UNTIL X > 3" is a perform_until whose body is
+    # "PERFORM A", and codegen never learned a second loop shape.
     def st_perform(self):
         self.next()
+        test_after = self._eat_test_clause()
         if self.at_word("UNTIL"):
             self.next()
             cond = self.parse_cond()
-            test_after = self._eat_test_clause()
+            test_after = self._eat_test_clause() or test_after
             body, closed = self._parse_block("END-PERFORM")
             return {"k": "perform_until", "cond": cond, "body": body,
                     "test_after": test_after, "closed": closed}
         if self.at_word("VARYING"):
-            self.next()
-            var = self.parse_item()
-            self.expect_word("FROM")
-            init = self.parse_item()
-            step = {"k": "num", "v": 1, "dec": 0}
-            if self.eat_word("BY"):
-                step = self.parse_item()
-            self.expect_word("UNTIL")
-            cond = self.parse_cond()
-            test_after = self._eat_test_clause()
+            var, init, step, cond, ta = self._varying_header()
             body, closed = self._parse_block("END-PERFORM")
             return {"k": "perform_varying", "var": var, "init": init,
                     "step": step, "cond": cond, "body": body,
-                    "test_after": test_after, "closed": closed}
-        # PERFORM n TIMES [paragraph | inline body]
-        if self.peek()[0] == "num":
-            t1 = self.peek(1)
-            if t1[0] == "word" and t1[1].upper() in ("TIMES", "TIME"):
-                count = self.parse_item()
-                self.next()                     # TIMES/TIME
-                return self._finish_times(count)
+                    "test_after": ta or test_after, "closed": closed}
+        if test_after:
+            t = self.peek()
+            raise CobolError(f"line {t[2]}: WITH TEST must be followed by "
+                             "UNTIL or VARYING")
+        # PERFORM n TIMES / PERFORM count-var TIMES [inline body]
+        if self.peek()[0] in ("num", "word") and self._times_follows(1):
+            count = self.parse_item()
+            self.next()                     # TIMES/TIME
+            return self._finish_times(count)
         name = self.ident()
-        # PERFORM para n TIMES -- unambiguous, returns directly
-        if self.peek()[0] == "num":
-            t1 = self.peek(1)
-            if t1[0] == "word" and t1[1].upper() in ("TIMES", "TIME"):
-                count = self.parse_item()
-                self.next()                     # TIMES/TIME
-                return {"k": "perform_times", "count": count,
-                        "para": name, "closed": False}
-        if self.at_word("THRU") or self.at_word("THROUGH"):
-            self.next()
-            end = self.ident()
-            return {"k": "perform_thru", "start": name, "end": end,
+        thru = None
+        if self.eat_word("THRU") or self.eat_word("THROUGH"):
+            thru = self.ident()
+        call = {"k": "perform_call", "para": name, "thru": thru,
+                "closed": False}
+        # PERFORM range n TIMES
+        if self.peek()[0] in ("num", "word") and self._times_follows(1):
+            count = self.parse_item()
+            self.next()                     # TIMES/TIME
+            return {"k": "perform_times", "count": count, "body": [call],
                     "closed": False}
-        return {"k": "perform_call", "para": name, "closed": False}
+        test_after = self._eat_test_clause()
+        if self.at_word("UNTIL"):
+            self.next()
+            cond = self.parse_cond()
+            test_after = self._eat_test_clause() or test_after
+            return {"k": "perform_until", "cond": cond, "body": [call],
+                    "test_after": test_after, "closed": False}
+        if self.at_word("VARYING"):
+            var, init, step, cond, ta = self._varying_header()
+            return {"k": "perform_varying", "var": var, "init": init,
+                    "step": step, "cond": cond, "body": [call],
+                    "test_after": ta or test_after, "closed": False}
+        if test_after:
+            t = self.peek()
+            raise CobolError(f"line {t[2]}: WITH TEST must be followed by "
+                             "UNTIL or VARYING")
+        return call
+
+    def _times_follows(self, k):
+        t = self.peek(k)
+        return t[0] == "word" and t[1].upper() in ("TIMES", "TIME")
+
+    def _varying_header(self):
+        """VARYING v FROM a [BY b] UNTIL c [WITH TEST ...]."""
+        self.expect_word("VARYING")
+        var = self.parse_item()
+        self.expect_word("FROM")
+        init = self.parse_item()
+        step = {"k": "num", "v": 1, "dec": 0}
+        if self.eat_word("BY"):
+            step = self.parse_item()
+        self.expect_word("UNTIL")
+        cond = self.parse_cond()
+        if self.at_word("AFTER"):
+            raise CobolError(
+                f"line {self.peek()[2]}: PERFORM VARYING ... AFTER (nested "
+                "varying, audit C11) is not supported yet")
+        return var, init, step, cond, self._eat_test_clause()
 
     def _eat_test_clause(self):
         """[WITH TEST BEFORE | WITH TEST AFTER] -> False (default) / True."""
-        if not self.at_word("WITH"):
+        if not (self.at_word("WITH") and self.peek(1)[0] == "word"
+                and self.peek(1)[1].upper() == "TEST"):
             return False
         self.next()
         self.expect_word("TEST")
@@ -1322,24 +1380,14 @@ class Parser:
         """PERFORM n TIMES followed by a paragraph name or an inline body."""
         t = self.peek()
         if t[0] == "word" and t[1].upper() not in STMT_KEYWORDS | {"END-PERFORM"}:
-            # PERFORM n TIMES para-name
-            return self._finish_times_para(count, self.ident())
-        if t[0] == "word" and t[1].upper() in STMT_KEYWORDS and \
-           not self.at_word("END-PERFORM"):
-            # next statement begins: treat as inline body start
-            pass
+            # PERFORM n TIMES para-name (accepted for compatibility)
+            call = {"k": "perform_call", "para": self.ident(), "thru": None,
+                    "closed": False}
+            return {"k": "perform_times", "count": count, "body": [call],
+                    "closed": False}
         body, closed = self._parse_block("END-PERFORM")
         return {"k": "perform_times", "count": count, "body": body,
                 "closed": closed}
-
-    def _finish_times_para(self, count, para):
-        # a paragraph reference must be followed by a statement boundary
-        t = self.peek()
-        if t[0] == "period" or (t[0] == "word" and t[1].upper() in STMT_KEYWORDS):
-            return {"k": "perform_times", "count": count, "para": para,
-                    "closed": False}
-        raise CobolError(f"PERFORM ... TIMES: cannot parse reference near "
-                         f"line {t[2]}: expected a paragraph name")
 
     # GO TO
     def st_go(self):
@@ -1347,6 +1395,12 @@ class Parser:
         self.expect_word("TO")
         name = self.ident()
         return {"k": "goto", "para": name, "closed": False}
+
+    # GOBACK: this compiler only builds main programs, where GOBACK ends
+    # the run unit like STOP RUN.
+    def st_goback(self):
+        self.next()
+        return {"k": "stop", "closed": False}
 
     # STOP RUN / STOP RUNNING
     def st_stop(self):
@@ -1616,12 +1670,22 @@ class Parser:
 
     # EXIT PARAGRAPH / EXIT PROGRAM
     def st_exit(self):
-        self.next()
+        t = self.next()
         if self.eat_word("PARAGRAPH"):
             return {"k": "exit_paragraph", "closed": False}
-        if self.eat_word("PROGRAM") or self.eat_word("SECTION"):
-            return {"k": "stop", "closed": False}
-        return {"k": "exit_paragraph", "closed": False}
+        if self.eat_word("SECTION"):
+            return {"k": "exit_section", "closed": False, "line": t[2]}
+        if self.eat_word("PROGRAM"):
+            # In a main program (the only kind cobol2rust builds) EXIT
+            # PROGRAM is ignored and execution continues -- GnuCOBOL 3.1.2
+            # agrees. It used to be compiled as STOP RUN.
+            return {"k": "noop", "closed": False}
+        if self.at_word("PERFORM"):
+            raise CobolError(f"line {t[2]}: EXIT PERFORM [CYCLE] is not "
+                             "supported yet (audit C18)")
+        # Bare EXIT is a no-op: it only gives a paragraph something to hold
+        # ("A-EXIT. EXIT."). It used to pop the PERFORM return stack.
+        return {"k": "noop", "closed": False}
 
     def st_continue(self):
         self.next()
@@ -2120,20 +2184,33 @@ class CodeGen:
             if s.get("notonsize"):
                 s["notonsize_id"] = nid
                 nid = self._assign_body(s["notonsize"], nid)
-        elif k == "perform_thru":
-            names = [p["name"] for p in self.p.paragraphs]
-            if s["start"] not in names or s["end"] not in names:
-                known = ", ".join(n for n in names if n) or "(none)"
-                raise CobolError(f"PERFORM THRU: paragraph not found "
-                                 f"(known: {known})")
-            si = names.index(s["start"])
-            ei = names.index(s["end"])
-            if ei < si:
-                raise CobolError("PERFORM THRU: end paragraph precedes start")
-            # segments occupy ids base..base+n-1; the first id was already
-            # consumed by the s["id"] = nid; nid += 1 at the top of this fn
-            nid += ei - si
         return nid
+
+    def _range(self, name, thru=None):
+        """Procedure range (first paragraph, last paragraph) for a
+        paragraph or SECTION name, optionally extended THRU another."""
+        paras = self.p.paragraphs
+        names = [p["name"] for p in paras]
+
+        def bounds(n):
+            if n not in names:
+                known = ", ".join(x for x in names if x) or "(none)"
+                raise CobolError(f"paragraph or section {n} not found "
+                                 f"(known: {known})")
+            i = names.index(n)
+            j = i
+            if paras[i].get("section"):
+                while j + 1 < len(paras) and not paras[j + 1].get("section"):
+                    j += 1
+            return i, j
+        si, sj = bounds(name)
+        if thru is not None:
+            ti, tj = bounds(thru)
+            if tj < si:
+                raise CobolError(f"PERFORM {name} THRU {thru}: the end "
+                                 "precedes the start")
+            sj = tj
+        return paras[si], paras[sj]
 
     # -- statement emission ----------------------------------------------------
     def L(self, sid, comment, lines):
@@ -2148,14 +2225,16 @@ class CodeGen:
         self.assign_ids()
         paras = self.p.paragraphs
         for idx, p in enumerate(paras):
+            self._cur_para = p
             self.emit_stmts(p["body"], p["end"])
-            if idx + 1 < len(paras):
-                nxt = paras[idx + 1]["start"]
-                ret = (f"if let Some(r) = ret_stack.pop() {{ pc = r; }} "
-                       f"else {{ pc = {nxt}; }}")
-            else:
-                ret = (f"if let Some(r) = ret_stack.pop() {{ pc = r; }} "
-                       f"else {{ pc = usize::MAX; }}")
+            nxt = paras[idx + 1]["start"] if idx + 1 < len(paras) \
+                else "usize::MAX"
+            # Return only if this paragraph ends the innermost active
+            # PERFORM range; otherwise fall into the next paragraph (COBOL
+            # semantics, and GnuCOBOL's).
+            ret = (f"if ret_stack.last().map_or(false, |&(_, e)| e == "
+                   f"{p['end']}) {{ pc = ret_stack.pop().unwrap().0; }} "
+                   f"else {{ pc = {nxt}; }}")
             self.L(p["end"], f"<end of {p['name'] or 'implicit main'}>", ret)
         self.out.sort(key=lambda e: e[0])
         return self.render()
@@ -2487,33 +2566,16 @@ class CodeGen:
 
         elif k == "perform_times":
             cc, _ct = self.expr(s["count"])
-            if s.get("para"):
-                target = self.para_label.get(s["para"])
-                if target is None:
-                    names = ", ".join(self.para_label) or "(none)"
-                    raise CobolError(f"paragraph {s['para']} not found "
-                                     f"(known: {names})")
-                chk = s["check_id"]
-                # entry: guard against PERFORM 0 TIMES
-                self.L(i, f"PERFORM {s['para']} {cc} TIMES",
-                       f"let t0 = ({cc}) as i64; "
-                       f"if t0 > 0 {{ times.push(t0); ret_stack.push({chk}); "
-                       f"pc = {target}; }} else {{ pc = {ft}; }}")
-                self.L(chk, "PERFORM TIMES check",
-                       f"let t = times.pop().unwrap(); "
-                       f"if t > 1 {{ times.push(t - 1); ret_stack.push({chk}); "
-                       f"pc = {target}; }} else {{ pc = {ft}; }}")
-            else:
-                bs = s["body_start"]
-                self.L(i, f"PERFORM {cc} TIMES",
-                       f"let t0 = ({cc}) as i64; "
-                       f"if t0 > 0 {{ times.push(t0); pc = {bs}; }} "
-                       f"else {{ pc = {ft}; }}")
-                self.emit_stmts(s["body"], s["check_id"])
-                self.L(s["check_id"], "PERFORM TIMES check",
-                       f"let t = times.pop().unwrap(); "
-                       f"if t > 1 {{ times.push(t - 1); pc = {bs}; }} "
-                       f"else {{ pc = {ft}; }}")
+            bs = s["body_start"]
+            self.L(i, f"PERFORM {cc} TIMES",
+                   f"let t0 = ({cc}) as i64; "
+                   f"if t0 > 0 {{ times.push(t0); pc = {bs}; }} "
+                   f"else {{ pc = {ft}; }}")
+            self.emit_stmts(s["body"], s["check_id"])
+            self.L(s["check_id"], "PERFORM TIMES check",
+                   f"let t = times.pop().unwrap(); "
+                   f"if t > 1 {{ times.push(t - 1); pc = {bs}; }} "
+                   f"else {{ pc = {ft}; }}")
 
         elif k == "perform_varying":
             c = self.cond(s["cond"])
@@ -2634,41 +2696,37 @@ class CodeGen:
             if s.get("notonsize"):
                 self.emit_stmts(s["notonsize"], ft)
 
-        elif k == "perform_thru":
-            # Desugar into a chain of paragraph calls: each perform_call
-            # pushes i+1 as its return address, which is exactly the next
-            # segment's label, so the last segment returns to ft.
-            names = [p["name"] for p in self.p.paragraphs]
-            si = names.index(s["start"])
-            ei = names.index(s["end"])
-            base = s["id"]
-            for n, nm in enumerate(names[si:ei + 1]):
-                self.emit_stmt({"k": "perform_call", "para": nm,
-                                "closed": False, "id": base + n},
-                               base + n + 1)
-
         elif k == "perform_call":
-            target = self.para_label.get(s["para"])
-            if target is None:
-                names = ", ".join(self.para_label) or "(none)"
-                raise CobolError(f"paragraph {s['para']} not found (known: {names})")
+            # Push (return address, end label of the range's last
+            # paragraph). Only that paragraph's end returns; every other
+            # paragraph end inside the range falls through, so GO TO within
+            # the range and PERFORM of a SECTION behave like COBOL.
             # Return address is the EMIT-TIME fallthrough, not i+1: when
             # the PERFORM is the last statement of an IF then-branch, i+1
             # is the else_id -- the paragraph would return straight into
             # the ELSE code instead of past END-IF.
-            self.L(i, f"PERFORM {s['para']}",
-                   f"ret_stack.push({ft}); pc = {target};")
+            first, last = self._range(s["para"], s.get("thru"))
+            what = s["para"] + (" THRU " + s["thru"] if s.get("thru") else "")
+            self.L(i, f"PERFORM {what}",
+                   f"ret_stack.push(({ft}, {last['end']})); "
+                   f"pc = {first['start']};")
 
         elif k == "goto":
-            target = self.para_label.get(s["para"])
-            if target is None:
-                names = ", ".join(self.para_label) or "(none)"
-                raise CobolError(f"paragraph {s['para']} not found (known: {names})")
-            self.L(i, f"GO TO {s['para']}", f"pc = {target};")
+            first, _last = self._range(s["para"])
+            self.L(i, f"GO TO {s['para']}", f"pc = {first['start']};")
 
         elif k == "exit_paragraph":
-            self.L(i, "EXIT PARAGRAPH",
-                   f"if let Some(r) = ret_stack.pop() {{ pc = r; }} else {{ pc = {ft}; }}")
+            # to the paragraph's end label, which returns if this paragraph
+            # ends the active PERFORM range and falls through otherwise
+            self.L(i, "EXIT PARAGRAPH", f"pc = {self._cur_para['end']};")
+
+        elif k == "exit_section":
+            sec = self._cur_para.get("sec")
+            if sec is None:
+                raise CobolError(f"line {s.get('line', '?')}: EXIT SECTION "
+                                 "outside a SECTION")
+            _first, last = self._range(sec)
+            self.L(i, "EXIT SECTION", f"pc = {last['end']};")
 
         elif k == "stop":
             self.L(i, "STOP RUN", "pc = usize::MAX;")
@@ -2900,7 +2958,7 @@ class CodeGen:
         return PRELUDE + struct + """fn main() {
     let mut ctx = __Ctx::new();
     let mut pc: usize = 0;
-    let mut ret_stack: Vec<usize> = Vec::new();
+    let mut ret_stack: Vec<(usize, usize)> = Vec::new();
     let mut times: Vec<i64> = Vec::new();
     let mut __files: std::collections::HashMap<String, __FileState> =
         std::collections::HashMap::new();
@@ -3222,7 +3280,7 @@ def main(argv=None):
         if rc.returncode != 0:
             print(f"error: rustc failed ({rc.returncode})", file=sys.stderr)
             return rc.returncode
-        return subprocess.run([exe]).returncode
+        return subprocess.run([os.path.abspath(exe)]).returncode
     if not args.emit_rs:
         print(f"next: rustc -O {out} -o {os.path.splitext(out)[0]}"
               + (".exe" if os.name == "nt" else ""))
