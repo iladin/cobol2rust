@@ -60,6 +60,10 @@ RUST_KEYWORDS = {
     "priv", "typeof", "unsized", "virtual", "yield", "try", "async", "await",
 }
 
+# figurative constants that may start a literal (88 VALUE lists)
+_FIGURATIVES = {"ZERO", "ZEROS", "ZEROES", "SPACE", "SPACES", "HIGH-VALUE",
+                "HIGH-VALUES", "LOW-VALUE", "LOW-VALUES"}
+
 STMT_KEYWORDS = {
     "MOVE", "ADD", "SUBTRACT", "MULTIPLY", "DIVIDE", "COMPUTE", "DISPLAY",
     "IF", "PERFORM", "GO", "STOP", "SET", "INITIALIZE", "EXIT", "CONTINUE",
@@ -274,6 +278,7 @@ class Parser:
         self._pending_fd = None  # FD awaiting its record entry
         self.program = None
         self._filler_seq = 0     # unique internal names for FILLER items
+        self.conds = {}          # level-88 condition names: NAME -> [cond]
 
     # -- token helpers -----------------------------------------------------
     def peek(self, k=0):
@@ -428,6 +433,8 @@ class Parser:
             level = 77
         else:
             raise CobolError(f"line {t[2]}: expected record level, found {t[1]!r}")
+        if level == 88:
+            return self._parse_88(t[2])
         name = self.ident()
 
         # FILLER is not a referenceable name, and several FILLERs may
@@ -579,6 +586,98 @@ class Parser:
             self.files[fd["name"]] = fd
             self._pending_fd = None
 
+    def _parse_88(self, line):
+        """88 cond-name VALUE[S] [IS|ARE] lit [THRU lit] [, lit ...]
+        [WHEN SET TO FALSE [IS] lit] .
+
+        A condition name has no storage: it names a test of the most
+        recently declared data item (its conditional variable)."""
+        name = self.ident()
+        parent = next((it for it in reversed(self.items)
+                       if it["level"] != 66), None)
+        if parent is None:
+            raise CobolError(f"line {line}: level 88 {name} has no "
+                             "conditional variable before it")
+        if parent["type"] == "group":
+            raise CobolError(
+                f"line {line}: level 88 {name} on group item "
+                f"{parent['short']} is not supported yet (only elementary "
+                "conditional variables; audit D03)")
+        if not (self.eat_word("VALUE") or self.eat_word("VALUES")):
+            raise CobolError(f"line {line}: level 88 {name} needs a VALUE "
+                             "clause")
+        self.eat_word("IS")
+        self.eat_word("ARE")
+        values = []
+        while True:
+            if self.at_op(","):
+                self.next()
+                continue
+            t = self.peek()
+            if self.at_dot() or t[0] == "eof" or self.at_word("WHEN") \
+                    or (t[0] == "word" and t[1].upper() not in
+                        _FIGURATIVES):
+                break
+            lo = self.parse_item()
+            hi = None
+            if self.eat_word("THRU") or self.eat_word("THROUGH"):
+                hi = self.parse_item()
+            values.append((lo, hi))
+        if not values:
+            raise CobolError(f"line {line}: level 88 {name}: expected a "
+                             "literal after VALUE")
+        false_val = None
+        if self.eat_word("WHEN"):
+            self.expect_word("SET")
+            self.expect_word("TO")
+            self.expect_word("FALSE")
+            self.eat_word("IS")
+            false_val = self.parse_item()
+        self.expect_dot()
+        cond = {"name": name, "var": parent["name"], "values": values,
+                "false": false_val, "line": line}
+        self.conds.setdefault(name, []).append(cond)
+        return None
+
+    def _cond_ref(self, name, line):
+        """The single condition named `name` (unqualified)."""
+        cands = self.conds[name]
+        if len(cands) > 1:
+            raise CobolError(f"line {line}: condition name {name} is "
+                             "declared more than once; qualification is not "
+                             "supported yet (audit M10)")
+        return cands[0]
+
+    def _cond_var_node(self, cond, ref):
+        """The conditional variable as an operand, keeping ref's subscript."""
+        if ref["k"] == "sub":
+            return {"k": "sub", "name": cond["var"], "idx": ref["idx"],
+                    "dec": 0, "line": ref.get("line")}
+        return {"k": "var", "name": cond["var"], "dec": 0,
+                "line": ref.get("line")}
+
+    def at_cond_name(self):
+        t = self.peek()
+        return t[0] == "word" and t[1].upper() in self.conds
+
+    def parse_cond_name(self):
+        """IF cond-name -> (var = v1) OR (var >= lo AND var <= hi) ..."""
+        ref = self.parse_item()
+        cond = self._cond_ref(ref["name"], ref.get("line"))
+        var = self._cond_var_node(cond, ref)
+        clauses, ops = [], []
+        for lo, hi in cond["values"]:
+            if hi is None:
+                cl = {"k": "cmp", "op": "=", "l": var, "r": lo}
+            else:
+                cl = {"k": "cond", "ops": ["AND"], "clauses": [
+                    {"k": "cmp", "op": ">=", "l": var, "r": lo},
+                    {"k": "cmp", "op": "<=", "l": var, "r": hi}]}
+            if clauses:
+                ops.append("OR")
+            clauses.append(cl)
+        return {"k": "cond", "clauses": clauses, "ops": ops}
+
     def read_pic(self):
         PICW = re.compile(r"[0-9SVXZPB]+")
         pl = None                      # line the picture started on
@@ -649,15 +748,26 @@ class Parser:
             if w in ("ZERO", "ZEROS", "ZEROES"):
                 self.next()
                 return {"k": "num", "v": 0, "dec": 0}
-            if w == "HIGH-VALUES":
+            if w in ("HIGH-VALUE", "HIGH-VALUES"):
                 self.next()
-                return {"k": "str", "v": "\xff", "dec": 0}
-            if w == "LOW-VALUES":
+                return {"k": "str", "v": "\xff", "dec": 0, "fig": True}
+            if w in ("LOW-VALUE", "LOW-VALUES"):
                 self.next()
-                return {"k": "str", "v": "\x00", "dec": 0}
+                return {"k": "str", "v": "\x00", "dec": 0, "fig": True}
             if w == "SPACE" or w == "SPACES":
                 self.next()
-                return {"k": "str", "v": " ", "dec": 0}
+                return {"k": "str", "v": " ", "dec": 0, "fig": True}
+            if w in ("QUOTE", "QUOTES"):
+                self.next()
+                return {"k": "str", "v": '"', "dec": 0, "fig": True}
+            if w == "ALL" and self.peek(1)[0] == "str":
+                # ALL "lit": the literal repeated to fill the other operand
+                self.next()
+                v = self.next()[1]
+                if not v:
+                    raise CobolError(f"line {t[2]}: ALL needs a non-empty "
+                                     "literal")
+                return {"k": "str", "v": v, "dec": 0, "fig": True}
             if w in STMT_KEYWORDS:
                 raise CobolError(f"line {t[2]}: {w!r} used where an operand was expected")
             self.next()
@@ -735,6 +845,8 @@ class Parser:
                 raise CobolError(f"line {self.peek()[2]}: expected ')'")
             self.next()
             return {"k": "not", "c": inner} if neg else inner
+        if self.at_cond_name():
+            return self.parse_cond_name()
         left = self.parse_expr()
         is_op = self.eat_word("IS")
         if self.at_word("NOT"):
@@ -1411,11 +1523,61 @@ class Parser:
 
     # SET x TO y
     def st_set(self):
-        self.next()
-        dest = self.parse_item()
+        t = self.next()
+        dests = []
+        while not (self.at_word("TO") or self.at_word("UP")
+                   or self.at_word("DOWN")) and self.peek()[0] != "eof":
+            if self.at_op(","):
+                self.next()
+                continue
+            dests.append(self.parse_item())
+        if not dests:
+            raise CobolError(f"line {t[2]}: SET needs a receiving item")
+        if self.at_word("UP") or self.at_word("DOWN"):
+            # SET idx UP BY n / DOWN BY n
+            op = "+" if self.next()[1].upper() == "UP" else "-"
+            self.expect_word("BY")
+            n = self.parse_item()
+            stmts = [{"k": "compute", "dest": d, "rounded": False,
+                      "closed": False,
+                      "expr": {"k": "bin", "op": op, "l": d, "r": n}}
+                     for d in dests]
+            if len(stmts) == 1:
+                return stmts[0]
+            return {"k": "if", "closed": False, "else": None, "then": stmts,
+                    "cond": {"k": "cond", "ops": [],
+                             "clauses": [{"k": "num", "v": 1, "dec": 0}]}}
         self.expect_word("TO")
+        names = [d.get("name") for d in dests]
+        if any(n in self.conds for n in names):
+            # SET cond-name ... TO TRUE / FALSE
+            if not all(n in self.conds for n in names):
+                raise CobolError(f"line {t[2]}: SET ... TO TRUE/FALSE mixes "
+                                 "condition names and data items")
+            truth = self.at_word("TRUE")
+            if not (self.eat_word("TRUE") or self.eat_word("FALSE")):
+                raise CobolError(f"line {t[2]}: SET condition-name expects "
+                                 "TO TRUE or TO FALSE")
+            moves = []
+            for d in dests:
+                cond = self._cond_ref(d["name"], t[2])
+                if truth:
+                    src = cond["values"][0][0]   # first value (or range lo)
+                elif cond["false"] is not None:
+                    src = cond["false"]
+                else:
+                    raise CobolError(
+                        f"line {t[2]}: SET {d['name']} TO FALSE needs "
+                        "WHEN SET TO FALSE on its level 88 entry")
+                moves.append({"k": "move", "srcs": [src], "closed": False,
+                              "dests": [self._cond_var_node(cond, d)]})
+            if len(moves) == 1:
+                return moves[0]
+            return {"k": "if", "closed": False, "else": None, "then": moves,
+                    "cond": {"k": "cond", "ops": [],
+                             "clauses": [{"k": "num", "v": 1, "dec": 0}]}}
         src = self.parse_item()
-        return {"k": "move", "srcs": [src], "dests": [dest], "closed": False}
+        return {"k": "move", "srcs": [src], "dests": dests, "closed": False}
 
     # SEARCH / SEARCH ALL -- linear scan over an OCCURS table (M5).
     # SEARCH ALL is codegen'd as a linear scan too (same results for
@@ -1945,13 +2107,30 @@ class CodeGen:
 
     def clause(self, cl):
         k = cl["k"]
+        if k == "cond":
+            return f"({self.cond(cl)})"
         if k == "not":
             return f"(!({self.cond(cl['c']) if cl['c']['k']=='cond' else self.clause(cl['c'])}))"
         if k == "cmp":
-            lc, lt = self.expr(cl["l"])
-            rc, rt = self.expr(cl["r"])
+            l, r = cl["l"], cl["r"]
+            # a figurative constant takes the length of the other operand
+            if r.get("fig") and l.get("k") in ("var", "sub"):
+                r = self._fill_fig(r, self.item(l))
+            if l.get("fig") and r.get("k") in ("var", "sub"):
+                l = self._fill_fig(l, self.item(r))
+            lc, lt = self.expr(l)
+            rc, rt = self.expr(r)
             return self.cmp_code(lc, lt, cl["op"], rc, rt)
         return self.truthy(cl)
+
+    def _fill_fig(self, node, it):
+        """SPACES / HIGH-VALUES / LOW-VALUES / QUOTES / ALL "lit" repeat to
+        fill an alphanumeric item (a bare literal would be space-padded)."""
+        if not node.get("fig") or it.get("type") != "str" or not it["len"]:
+            return node
+        v = node["v"]
+        n = it["len"]
+        return dict(node, v=(v * (n // len(v) + 1))[:n])
 
     def cmp_code(self, lc, lt, op, rc, rt):
         """Compare two Rust code fragments with COBOL semantics."""
@@ -2288,7 +2467,7 @@ class CodeGen:
                     raise CobolError(
                         f"MOVE {sg['name']}: a group item has no single "
                         "value; MOVE group TO group only")
-                sc, st = self.expr(src)
+                sc, st = self.expr(self._fill_fig(src, dit))
                 lines.extend(self.store(d, sc, st, dit))
             lines.append(f"pc = {ft};")
             self.L(i, "MOVE ... TO ...", lines)
